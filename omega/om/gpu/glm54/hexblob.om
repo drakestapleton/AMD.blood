@@ -1,0 +1,38 @@
+om2
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note stdin: machine code. stdout: kernels.om, the same bytes as one hexadecimal text.
+global b uchar 1048576
+global o uchar 2097152
+text a "note SPDX-License-Identifier: MIT\nnote Copyright (c) 2026 Drake Stapleton <drake@aienos.com>\nnote Machine code of gpu/amd/gfx942/nano5/glm54.s, written by build_kernels.sh. Do not edit.\ntext g4Blob \""
+text z "\"\n"
+fn main to int
+n = ulong 0
+while lt n 1048576 bound 1048576
+r = read 0 b n sub 1048576 n
+if le r 0
+break
+end
+n = add n ulong r
+end
+for i ulong n bound 1048576
+for j ulong 2
+d = and shr get b i mul sub 1 j 4 15
+if ge d 10
+d = add d 39
+end
+put o add mul i 2 j uchar add d 48
+end
+end
+r = write 1 a 0 len a
+p = ulong 0
+while lt p mul n 2 bound 1048576
+r = write 1 o p sub mul n 2 p
+if le r 0
+ret 1
+end
+p = add p ulong r
+end
+r = write 1 z 0 len z
+ret 0
+end

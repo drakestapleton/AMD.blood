@@ -1,0 +1,709 @@
+om2
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note Standalone Pure Seeded OM-2 GGUF v3 GPT-2/GLM byte-level BPE tokenizer CLI (gguf-tok).
+note Cross-platform: Linux AArch64, Linux x86-64, Apple Silicon macOS. Self-contained static binary.
+note Usage:
+note   gguf-tok --self-test
+note   gguf-tok --shard FILE.gguf --encode "TEXT"
+note   gguf-tok --shard FILE.gguf --decode "id1,id2,..."
+
+const GT_VOCAB_CAP ulong 155000
+const GT_ARENA_CAP ulong 2097152
+const GT_TOK_HASH ulong 524288
+const GT_MRG_HASH ulong 1048576
+
+global gtFd int 1
+global gtPos ulong 1
+global gtBufPos ulong 1
+global gtBufLen ulong 1
+global gtBuf uchar 1048576
+global gtKey uchar 512
+global gtKeyLen ulong 1
+global gtStrBuf uchar 4096
+global gtArgBuf uchar 65536
+global gtShardPath uchar 1024
+global gtShardLen ulong 1
+global gtInput uchar 65536
+global gtInLen ulong 1
+global gtMode ulong 1
+
+global gtArena uchar 2097152
+global gtArenaUsed ulong 1
+global gtOff uint 155000
+global gtLen ushort 155000
+global gtType uchar 155000
+global gtVocabN ulong 1
+global gtHashTab uint 524288
+global gtMrgKey ulong 1048576
+global gtMrgRank uint 1048576
+global gtB2u uint 256
+global gtU2b short 512
+global gtOutIds uint 16384
+global gtOutN ulong 1
+global gtWork uint 4096
+global gtTmp uchar 4096
+global gtDec uchar 131072
+global gtDecLen ulong 1
+
+text gtKTokens "tokenizer.ggml.tokens"
+text gtKTokType "tokenizer.ggml.token_type"
+text gtKMerges "tokenizer.ggml.merges"
+text gtFSelf "--self-test"
+text gtFShard "--shard"
+text gtFEnc "--encode"
+text gtFDec "--decode"
+text gtTUsage "usage: gguf-tok [--self-test | --shard FILE.gguf (--encode TEXT | --decode ID,ID,...)]\n"
+text gtTSelfOk "GGUF_TOK_SELFTEST=PASS\n"
+text gtTSelfFail "GGUF_TOK_SELFTEST=FAIL\n"
+text gtTErr "gguf-tok error "
+text gtTNl "\n"
+text gtTComma ","
+text gtTSample "hi hi!"
+
+fn gtWriteAll fd int buf view uchar * off ulong n ulong to void
+p = ulong 0
+while lt p n bound 1048576
+w = write fd buf add off p sub n p
+if le w 0
+exit 1
+end
+p = add p ulong w
+end
+end
+
+fn gtStr fd int s view uchar * to void
+gtWriteAll fd s 0 len s
+end
+
+fn gtPutU fd int v ulong to void
+b = new uchar 24 0
+p = ulong 24
+x = v
+while or eq p 24 gt x 0 bound 24
+p = sub p 1
+put b p uchar add 48 rem x 10
+x = div x 10
+end
+gtWriteAll fd b p sub 24 p
+end
+
+fn gtStop code ulong to void
+gtStr 2 gtTErr
+gtPutU 2 code
+gtStr 2 gtTNl
+exit 1
+end
+
+fn gtFill to void
+got = pread get gtFd 0 gtBuf 0 1048576 long get gtPos 0
+if le got 0
+gtStop 60
+end
+put gtPos 0 add get gtPos 0 ulong got
+put gtBufPos 0 0
+put gtBufLen 0 ulong got
+end
+
+fn gtU8 to ulong
+if ge get gtBufPos 0 get gtBufLen 0
+gtFill
+end
+p = get gtBufPos 0
+put gtBufPos 0 add p 1
+ret ulong get gtBuf p
+end
+
+fn gtSkip n ulong to void
+rem_n = n
+avail = sub get gtBufLen 0 get gtBufPos 0
+if le rem_n avail
+put gtBufPos 0 add get gtBufPos 0 rem_n
+ret
+end
+rem_n = sub rem_n avail
+put gtPos 0 add get gtPos 0 rem_n
+put gtBufPos 0 0
+put gtBufLen 0 0
+end
+
+fn gtU32 to ulong
+b0 = gtU8
+b1 = gtU8
+b2 = gtU8
+b3 = gtU8
+ret or or b0 shl b1 8 or shl b2 16 shl b3 24
+end
+
+fn gtU64 to ulong
+lo = gtU32
+hi = gtU32
+ret or lo shl hi 32
+end
+
+fn gtReadKey to void
+n = gtU64
+k = ulong 0
+for i ulong n bound 65536
+c = gtU8
+if lt k 511
+put gtKey k uchar c
+k = add k 1
+end
+end
+put gtKeyLen 0 k
+end
+
+fn gtKeyEq s view uchar * to bool
+if ne get gtKeyLen 0 len s
+ret false
+end
+for i ulong len s bound 512
+if ne get gtKey i get s i
+ret false
+end
+end
+ret true
+end
+
+fn gtSkipVal vt ulong to void
+if or or eq vt 0 eq vt 1 eq vt 7
+gtSkip 1
+ret
+end
+if or eq vt 2 eq vt 3
+gtSkip 2
+ret
+end
+if or or eq vt 4 eq vt 5 eq vt 6
+gtSkip 4
+ret
+end
+if or or eq vt 10 eq vt 11 eq vt 12
+gtSkip 8
+ret
+end
+if eq vt 8
+n = gtU64
+gtSkip n
+ret
+end
+if eq vt 9
+aty = gtU32
+al = gtU64
+if or or eq aty 0 eq aty 1 eq aty 7
+gtSkip al
+ret
+end
+if or eq aty 2 eq aty 3
+gtSkip mul al 2
+ret
+end
+if or or eq aty 4 eq aty 5 eq aty 6
+gtSkip mul al 4
+ret
+end
+if or or eq aty 10 eq aty 11 eq aty 12
+gtSkip mul al 8
+ret
+end
+for i ulong al bound 1000000
+gtSkipVal aty
+end
+ret
+end
+gtStop 61
+end
+
+fn gtFnv buf view uchar * off ulong n ulong to ulong
+h = ulong 2166136261
+for i ulong n bound 4096
+h = xor h ulong get buf add off i
+h = and mul and h 0xffffffff 16777619 0xffffffff
+end
+ret h
+end
+
+fn gtInsHash id ulong off ulong n ulong to void
+h = and gtFnv gtArena off n sub GT_TOK_HASH 1
+for p ulong GT_TOK_HASH bound 524288
+cur = get gtHashTab h
+if eq cur 0
+put gtHashTab h uint add id 1
+ret
+end
+h = and add h 1 sub GT_TOK_HASH 1
+end
+gtStop 62
+end
+
+fn gtLookup buf view uchar * off ulong n ulong to long
+h = and gtFnv buf off n sub GT_TOK_HASH 1
+for p ulong GT_TOK_HASH bound 524288
+cur = get gtHashTab h
+if eq cur 0
+ret -1
+end
+id = sub ulong cur 1
+if eq ulong get gtLen id n
+ao = ulong get gtOff id
+eqv = true
+for j ulong n bound 4096
+if ne get gtArena add ao j get buf add off j
+eqv = false
+break
+end
+end
+if eqv
+ret long id
+end
+end
+h = and add h 1 sub GT_TOK_HASH 1
+end
+ret -1
+end
+
+fn gtMrgHash key ulong to ulong
+lo = and key 0xffffffff
+hi = shr key 32
+x = xor lo mul hi 2654435761
+x = xor x shr x 16
+ret and mul and x 0xffffffff 2246822519 sub GT_MRG_HASH 1
+end
+
+fn gtMrgIns a ulong b ulong rank ulong to void
+key = add or shl a 24 b 1
+h = gtMrgHash key
+for p ulong GT_MRG_HASH bound 1048576
+cur = get gtMrgKey h
+if eq cur 0
+put gtMrgKey h key
+put gtMrgRank h uint rank
+ret
+end
+if eq cur key
+ret
+end
+h = and add h 1 sub GT_MRG_HASH 1
+end
+gtStop 63
+end
+
+fn gtMrgFind a ulong b ulong to long
+key = add or shl a 24 b 1
+h = gtMrgHash key
+for p ulong GT_MRG_HASH bound 1048576
+cur = get gtMrgKey h
+if eq cur 0
+ret -1
+end
+if eq cur key
+ret long get gtMrgRank h
+end
+h = and add h 1 sub GT_MRG_HASH 1
+end
+ret -1
+end
+
+fn gtIsDirect b ulong to bool
+if and ge b 33 le b 126
+ret true
+end
+if and ge b 161 le b 172
+ret true
+end
+if and ge b 174 le b 255
+ret true
+end
+ret false
+end
+
+fn gtInitBpe to void
+for i ulong 512
+put gtU2b i -1
+end
+n = ulong 0
+for b ulong 256
+cp = ulong 0
+if gtIsDirect b
+cp = b
+else
+cp = add 256 n
+n = add n 1
+end
+put gtU2b cp short b
+ml = ulong 0
+if lt cp 128
+put gtTmp 0 uchar cp
+ml = 1
+else
+put gtTmp 0 uchar or 0xc0 shr cp 6
+put gtTmp 1 uchar or 0x80 and cp 63
+ml = 2
+end
+id = gtLookup gtTmp 0 ml
+if ge id 0
+put gtB2u b uint id
+end
+end
+end
+
+fn gtLoadGguf to void
+fd = fopen gtShardPath 0 get gtShardLen 0 0 0
+if lt fd 0
+gtStop 70
+end
+put gtFd 0 int fd
+put gtPos 0 0
+put gtBufPos 0 0
+put gtBufLen 0 0
+m = gtU32
+if ne m 0x46554747
+gtStop 72
+end
+ver = gtU32
+nt = gtU64
+nkv = gtU64
+for i ulong nkv bound 256
+gtReadKey
+vt = gtU32
+if gtKeyEq gtKTokens
+aty = gtU32
+al = gtU64
+put gtVocabN 0 al
+used = ulong 0
+for id ulong al bound 155000
+sl = gtU64
+put gtOff id uint used
+put gtLen id ushort sl
+for j ulong sl bound 4096
+put gtArena add used j uchar gtU8
+end
+gtInsHash id used sl
+used = add used sl
+end
+put gtArenaUsed 0 used
+continue
+end
+if gtKeyEq gtKTokType
+aty = gtU32
+al = gtU64
+for id ulong al bound 155000
+put gtType id uchar and gtU32 255
+end
+continue
+end
+if gtKeyEq gtKMerges
+aty = gtU32
+al = gtU64
+for r ulong al bound 400000
+sl = gtU64
+if gt sl 4096
+gtSkip sl
+continue
+end
+sp = ulong 999999
+for j ulong sl bound 4096
+c = gtU8
+put gtStrBuf j uchar c
+if and eq c 32 eq sp 999999
+sp = j
+end
+end
+if lt sp sl
+ia = gtLookup gtStrBuf 0 sp
+ib = gtLookup gtStrBuf add sp 1 sub sub sl sp 1
+if and ge ia 0 ge ib 0
+gtMrgIns ulong ia ulong ib r
+end
+end
+end
+continue
+end
+gtSkipVal vt
+end
+c = fclose int fd
+gtInitBpe
+end
+
+fn gtBpeChunk buf view uchar * start ulong clen ulong to void
+if eq clen 0
+ret
+end
+m = clen
+if gt m 4096
+m = 4096
+end
+for i ulong m bound 4096
+put gtWork i get gtB2u ulong get buf add start i
+end
+while gt m 1 bound 4096
+best_r = ulong 0xffffffff
+best_i = ulong 999999
+for i ulong sub m 1 bound 4096
+r = gtMrgFind ulong get gtWork i ulong get gtWork add i 1
+if ge r 0
+if lt ulong r best_r
+best_r = ulong r
+best_i = i
+end
+end
+end
+if eq best_i 999999
+break
+end
+ia = ulong get gtWork best_i
+ib = ulong get gtWork add best_i 1
+oa = ulong get gtOff ia
+la = ulong get gtLen ia
+ob = ulong get gtOff ib
+lb = ulong get gtLen ib
+for j ulong la bound 2048
+put gtTmp j get gtArena add oa j
+end
+for j ulong lb bound 2048
+put gtTmp add la j get gtArena add ob j
+end
+nid = gtLookup gtTmp 0 add la lb
+if lt nid 0
+break
+end
+put gtWork best_i uint nid
+for j ulong sub sub m best_i 2 bound 4096
+put gtWork add add best_i 1 j get gtWork add add best_i 2 j
+end
+m = sub m 1
+end
+for i ulong m bound 4096
+outn = get gtOutN 0
+if lt outn 16384
+put gtOutIds outn get gtWork i
+put gtOutN 0 add outn 1
+end
+end
+end
+
+fn gtDecodeOne tid ulong to void
+if ge tid get gtVocabN 0
+ret
+end
+ao = ulong get gtOff tid
+al = ulong get gtLen tid
+tt = get gtType tid
+if or eq tt 3 eq tt 4
+for i ulong al bound 256
+dl = get gtDecLen 0
+if lt dl 131072
+put gtDec dl get gtArena add ao i
+put gtDecLen 0 add dl 1
+end
+end
+ret
+end
+i = ulong 0
+while lt i al bound 1024
+b0 = ulong get gtArena add ao i
+cp = ulong 0
+if lt b0 128
+cp = b0
+i = add i 1
+else
+if and eq and b0 0xe0 0xc0 lt add i 1 al
+b1 = ulong get gtArena add add ao i 1
+cp = or shl and b0 31 6 and b1 63
+i = add i 2
+else
+dl = get gtDecLen 0
+if lt dl 131072
+put gtDec dl uchar b0
+put gtDecLen 0 add dl 1
+end
+i = add i 1
+continue
+end
+end
+if lt cp 512
+rb = get gtU2b cp
+if ge rb 0
+dl = get gtDecLen 0
+if lt dl 131072
+put gtDec dl uchar rb
+put gtDecLen 0 add dl 1
+end
+continue
+end
+end
+dl = get gtDecLen 0
+if lt dl 131072
+put gtDec dl uchar b0
+put gtDecLen 0 add dl 1
+end
+end
+end
+
+fn gtSelfTest to int
+note Offline synthetic 257-token GPT-2 BPE vocab + merge("h","i")->"hi" round-trip test
+used = ulong 0
+n_non = ulong 0
+for b ulong 256
+cp = ulong 0
+if gtIsDirect b
+cp = b
+else
+cp = add 256 n_non
+n_non = add n_non 1
+end
+put gtOff b uint used
+if lt cp 128
+put gtArena used uchar cp
+put gtLen b 1
+gtInsHash b used 1
+used = add used 1
+else
+put gtArena used uchar or 0xc0 shr cp 6
+put gtArena add used 1 uchar or 0x80 and cp 63
+put gtLen b 2
+gtInsHash b used 2
+used = add used 2
+end
+put gtType b 1
+end
+note Add merged token 256 = "hi"
+put gtOff 256 uint used
+put gtArena used 104
+put gtArena add used 1 105
+put gtLen 256 2
+put gtType 256 1
+gtInsHash 256 used 2
+put gtArenaUsed 0 add used 2
+put gtVocabN 0 257
+gtInitBpe
+gtMrgIns ulong get gtB2u 104 ulong get gtB2u 105 0
+put gtOutN 0 0
+gtBpeChunk gtTSample 0 len gtTSample
+note "hi hi!" (6 bytes) must merge both "hi"s into token 256 -> 4 tokens: [256, space, 256, '!']
+if or ne get gtOutN 0 4 or ne get gtOutIds 0 256 ne get gtOutIds 2 256
+gtStr 1 gtTSelfFail
+ret 1
+end
+put gtDecLen 0 0
+for i ulong get gtOutN 0 bound 64
+gtDecodeOne ulong get gtOutIds i
+end
+if ne get gtDecLen 0 len gtTSample
+gtStr 1 gtTSelfFail
+ret 1
+end
+for i ulong len gtTSample bound 64
+if ne get gtDec i get gtTSample i
+gtStr 1 gtTSelfFail
+ret 1
+end
+end
+gtStr 1 gtTSelfOk
+ret 0
+end
+
+fn gtArgEq idx ulong pat view uchar * to bool
+al = argread idx gtArgBuf 0 16384
+if ne al long len pat
+ret false
+end
+for i ulong len pat bound 64
+if ne get gtArgBuf i get pat i
+ret false
+end
+end
+ret true
+end
+
+fn main to int
+put gtMode 0 0
+nargs = ulong argcnt
+i = ulong 1
+while lt i nargs bound 64
+if gtArgEq i gtFSelf
+put gtMode 0 1
+i = add i 1
+continue
+end
+if and gtArgEq i gtFShard lt add i 1 nargs
+al = argread add i 1 gtArgBuf 0 1024
+if gt al 0
+for j ulong ulong al bound 1024
+put gtShardPath j get gtArgBuf j
+end
+put gtShardLen 0 ulong al
+end
+i = add i 2
+continue
+end
+if and gtArgEq i gtFEnc lt add i 1 nargs
+al = argread add i 1 gtArgBuf 0 65536
+if gt al 0
+for j ulong ulong al bound 65536
+put gtInput j get gtArgBuf j
+end
+put gtInLen 0 ulong al
+end
+put gtMode 0 2
+i = add i 2
+continue
+end
+if and gtArgEq i gtFDec lt add i 1 nargs
+al = argread add i 1 gtArgBuf 0 65536
+if gt al 0
+for j ulong ulong al bound 65536
+put gtInput j get gtArgBuf j
+end
+put gtInLen 0 ulong al
+end
+put gtMode 0 3
+i = add i 2
+continue
+end
+i = add i 1
+end
+if eq get gtMode 0 1
+ret gtSelfTest
+end
+if or eq get gtMode 0 0 eq get gtShardLen 0 0
+gtStr 2 gtTUsage
+ret 2
+end
+gtLoadGguf
+if eq get gtMode 0 2
+put gtOutN 0 0
+gtBpeChunk gtInput 0 get gtInLen 0
+for k ulong get gtOutN 0 bound 16384
+if gt k 0
+gtStr 1 gtTComma
+end
+gtPutU 1 ulong get gtOutIds k
+end
+gtStr 1 gtTNl
+ret 0
+end
+note Decode comma-separated IDs
+put gtDecLen 0 0
+cur = ulong 0
+has = false
+for k ulong get gtInLen 0 bound 65536
+c = get gtInput k
+if and ge c 48 le c 57
+cur = add mul cur 10 ulong sub c 48
+has = true
+else
+if has
+gtDecodeOne cur
+cur = 0
+has = false
+end
+end
+end
+if has
+gtDecodeOne cur
+end
+gtWriteAll 1 gtDec 0 get gtDecLen 0
+ret 0
+end

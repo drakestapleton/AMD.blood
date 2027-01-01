@@ -1,0 +1,366 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note Pure Seeded OM-2 MI300X runtime for GLM-5.4 (gfx942): kernel loader, LUT upload, 200 GiB VRAM slab allocator, AQL dispatch, and exact f64 RoPE.
+
+const G4_KERNELS ulong 27
+const G4_SLAB ulong 3221225472
+const G4_MAX_SLABS ulong 64
+
+const K_ZERO ulong 0
+const K_COPY ulong 1
+const K_ADD ulong 2
+const K_LOOP_BLEND ulong 3
+const K_RMSNORM ulong 4
+const K_LAYERNORM128 ulong 5
+const K_SILU_MUL ulong 6
+const K_ROPE64 ulong 7
+const K_HADAMARD128 ulong 8
+const K_EMBED_Q4_K ulong 9
+const K_GEMV_F32 ulong 10
+const K_GEMV_Q8_0 ulong 11
+const K_GEMV_Q5_K ulong 12
+const K_GEMV_Q6_K ulong 13
+const K_GEMV_IQ4_XS ulong 14
+const K_MOE_ROUTE ulong 15
+const K_MOE_IQ1_M ulong 16
+const K_MOE_IQ1_S ulong 17
+const K_MOE_IQ2_XXS ulong 18
+const K_MOE_REDUCE ulong 19
+const K_LOOP_SIGMOID ulong 20
+const K_PACK_Q_MLA ulong 21
+const K_KV_STORE ulong 22
+const K_MLA_ATTN ulong 23
+const K_DSA_SCORE ulong 24
+const K_ARGMAX_PART ulong 25
+const K_ARGMAX_FINAL ulong 26
+
+global g4Slab long 100
+global g4SlabPos ulong 100
+global g4SlabN ulong 1
+global g4HitS ulong 1
+global g4HitO ulong 1
+global g4Io uchar 16777216
+global g4CodeM long 1
+global g4LutM long 1
+global g4LutVa ulong 1
+global g4Lds ulong 32
+global g4Wg ulong 32
+global g4BindN ulong 1
+global g4Aside uchar 1
+global g4InvFreq f64 32
+global g4CsBuf uchar 256
+
+text g4TErr "glm54 error "
+text g4TNl "\n"
+
+fn g4WriteAll fd int buf view uchar * off ulong n ulong to void
+p = ulong 0
+while lt p n bound 1048576
+w = write fd buf add off p sub n p
+if le w 0
+exit 1
+end
+p = add p ulong w
+end
+end
+
+fn g4Str fd int s view uchar * to void
+g4WriteAll fd s 0 len s
+end
+
+fn g4PutU fd int v ulong to void
+b = new uchar 24 0
+p = ulong 24
+x = v
+while or eq p 24 gt x 0 bound 24
+p = sub p 1
+put b p uchar add 48 rem x 10
+x = div x 10
+end
+g4WriteAll fd b p sub 24 p
+end
+
+fn g4Stop code ulong to void
+g4Str 2 g4TErr
+g4PutU 2 code
+g4Str 2 g4TNl
+exit 1
+end
+
+fn g4Hex c uchar to ulong
+if ge c 97
+ret sub ulong c 87
+end
+if ge c 65
+ret sub ulong c 55
+end
+ret sub ulong c 48
+end
+
+fn g4Rec32 p ulong to ulong
+b0 = ulong get g4Io p
+b1 = ulong get g4Io add p 1
+b2 = ulong get g4Io add p 2
+b3 = ulong get g4Io add p 3
+ret or or b0 shl b1 8 or shl b2 16 shl b3 24
+end
+
+fn g4Put32 p ulong v ulong to void
+put g4Io p uchar and v 255
+put g4Io add p 1 uchar and shr v 8 255
+put g4Io add p 2 uchar and shr v 16 255
+put g4Io add p 3 uchar and shr v 24 255
+end
+
+fn g4PutF32 p ulong v f32 to void
+g4Put32 p ulong bitcast uint v
+end
+
+fn g4GetF32 buf view uchar * p ulong to f32
+b0 = uint get buf p
+b1 = uint get buf add p 1
+b2 = uint get buf add p 2
+b3 = uint get buf add p 3
+u = or or b0 shl b1 8 or shl b2 16 shl b3 24
+ret bitcast f32 u
+end
+
+note Allocate bytes in 2 GiB MI300X VRAM slabs (256-byte aligned). Returns GPU VA.
+fn g4Alloc bytes ulong to ulong
+need = mul div add bytes 255 256 256
+if gt need G4_SLAB
+g4Stop 40
+end
+n = get g4SlabN 0
+for i ulong n bound 64
+p = get g4SlabPos i
+if le add p need G4_SLAB
+put g4SlabPos i add p need
+put g4HitS 0 i
+put g4HitO 0 p
+ret add mapaddr get g4Slab i p
+end
+end
+if ge n G4_MAX_SLABS
+g4Stop 41
+end
+m = a5New G4_SLAB A5_VRAM
+put g4Slab n m
+put g4SlabPos n need
+put g4SlabN 0 add n 1
+put g4HitS 0 n
+put g4HitO 0 0
+ret mapaddr m
+end
+
+fn g4UpIo off ulong n ulong to void
+w = mapwrite get g4Slab get g4HitS 0 add get g4HitO 0 off g4Io 0 n
+if ne w long n
+g4Stop 42
+end
+end
+
+note Pack kernarg uint32, uint64 (VA), or float32 into a5Ka[64*a5N + 4*bindN]
+fn g4W v uint to void
+i = add mul get a5N 0 64 mul get g4BindN 0 4
+put a5Ka i uchar and v 255
+put a5Ka add i 1 uchar and shr v 8 255
+put a5Ka add i 2 uchar and shr v 16 255
+put a5Ka add i 3 uchar shr v 24
+put g4BindN 0 add get g4BindN 0 1
+end
+
+fn g4P va ulong to void
+g4W uint and va 0xffffffff
+g4W uint shr va 32
+end
+
+fn g4Fl v f32 to void
+g4W bitcast uint v
+end
+
+fn g4Side to void
+put g4Aside 0 1
+end
+
+fn g4Run to void
+a5Kick
+a5Wait
+end
+
+fn g4Go k ulong gx ulong gy ulong to void
+put g4BindN 0 0
+a5Launch add mapaddr get g4CodeM 0 mul k 64 get g4Lds k get g4Wg k gx gy eq get g4Aside 0 0
+put g4Aside 0 0
+if ge get a5N 0 2000
+g4Run
+end
+end
+
+note Load 64-byte AMDHSA descriptors + machine code from kernels.om (g4Blob for gfx942 or g4Blob950 for gfx950)
+fn g4LoadCode to void
+n = div len g4Blob 2
+if eq get a5GfxVer 0 90500
+n = div len g4Blob950 2
+for i ulong n bound 1048576
+hi = g4Hex get g4Blob950 mul i 2
+lo = g4Hex get g4Blob950 add mul i 2 1
+put g4Io add 4096 i uchar add mul hi 16 lo
+end
+else
+for i ulong n bound 1048576
+hi = g4Hex get g4Blob mul i 2
+lo = g4Hex get g4Blob add mul i 2 1
+put g4Io add 4096 i uchar add mul hi 16 lo
+end
+end
+for k ulong G4_KERNELS
+t = add 4096 mul k 16
+ent = g4Rec32 t
+put g4Lds k g4Rec32 add t 4
+vg = g4Rec32 add t 8
+put g4Wg k g4Rec32 add t 12
+d = mul k 64
+for i ulong 64
+put g4Io add d i 0
+end
+g4Put32 d get g4Lds k
+g4Put32 add d 8 64
+g4Put32 add d 16 sub add 4096 ent d
+g4Put32 add d 44 sub div vg 4 1
+g4Put32 add d 48 or 0x00af0340 sub div vg 8 1
+g4Put32 add d 52 0x184
+g4Put32 add d 56 8
+end
+sz = add 4096 n
+m = a5New add sz 4096 A5_CODE
+r = mapwrite m 0 g4Io 0 sz
+if ne r long sz
+g4Stop 48
+end
+put g4CodeM 0 m
+end
+
+note Upload GGML LUTs (iq1s_grid + iq2xxs_grid + kvalues_iq4nl = 18496 B) to VRAM
+fn g4LoadLuts to void
+n = div len g4LutHex 2
+for i ulong n bound 65536
+hi = g4Hex get g4LutHex mul i 2
+lo = g4Hex get g4LutHex add mul i 2 1
+put g4Io i uchar add mul hi 16 lo
+end
+m = a5New add n 4096 A5_VRAM
+r = mapwrite m 0 g4Io 0 n
+if ne r long n
+g4Stop 49
+end
+put g4LutM 0 m
+put g4LutVa 0 mapaddr m
+end
+
+note Exact f64 exp(x) via range reduction x = k*ln(2) + r, |r| <= ln(2)/2
+fn g4Exp64 x f64 to f64
+if lt x -700.0
+ret 0.0
+end
+if gt x 700.0
+ret 1.0e300
+end
+inv_ln2 = f64 1.4426950408889634
+ln2 = f64 0.6931471805599453
+kf = mul x inv_ln2
+k = long 0
+if ge kf 0.0
+k = long add kf 0.5
+else
+k = long sub kf 0.5
+end
+r = sub x mul f64 k ln2
+s = f64 1.0
+term = f64 1.0
+for i ulong 20
+term = div mul term r f64 add i 1
+s = add s term
+end
+if gt k 0
+for i ulong ulong k bound 1024
+s = mul s 2.0
+end
+else
+if lt k 0
+for i ulong ulong neg k bound 1024
+s = mul s 0.5
+end
+end
+end
+ret s
+end
+
+note Exact f64 cos(x) and sin(x) into g4CsBuf at float offset 2*idx
+fn g4SinCosPair idx ulong ang f64 to void
+two_pi = f64 6.283185307179586
+pi = f64 3.141592653589793
+q = div ang two_pi
+qi = long 0
+if ge q 0.0
+qi = long add q 0.5
+else
+qi = long sub q 0.5
+end
+r = sub ang mul f64 qi two_pi
+if gt r pi
+r = sub r two_pi
+end
+if lt r neg pi
+r = add r two_pi
+end
+r2 = mul r r
+cs = f64 1.0
+ct = f64 1.0
+sn = r
+st = r
+for k ulong 12
+d1 = f64 mul add k 1 2
+d0 = sub d1 1.0
+ct = div mul neg ct r2 mul d0 d1
+cs = add cs ct
+st = div mul neg st r2 mul d1 add d1 1.0
+sn = add sn st
+end
+cf = f32 cs
+sf = f32 sn
+cb = bitcast uint cf
+sb = bitcast uint sf
+p = mul idx 8
+put g4CsBuf p uchar and cb 255
+put g4CsBuf add p 1 uchar and shr cb 8 255
+put g4CsBuf add p 2 uchar and shr cb 16 255
+put g4CsBuf add p 3 uchar shr cb 24
+put g4CsBuf add p 4 uchar and sb 255
+put g4CsBuf add p 5 uchar and shr sb 8 255
+put g4CsBuf add p 6 uchar and shr sb 16 255
+put g4CsBuf add p 7 uchar shr sb 24
+end
+
+note Precompute GLM-5.4 RoPE inv_freq[i] = 8000000^(-2i/64), ln(8000000) = 15.894952099644108
+fn g4InitRope to void
+ln_base = f64 15.89495209964411
+for i ulong 32
+ex = div mul neg ln_base f64 mul i 2 64.0
+put g4InvFreq i g4Exp64 ex
+end
+end
+
+fn g4FillRope pos ulong to void
+pf = f64 pos
+for i ulong 32
+g4SinCosPair i mul pf get g4InvFreq i
+end
+end
+
+fn g4InitGpu to void
+a5Open
+g4LoadCode
+g4LoadLuts
+g4InitRope
+end

@@ -25,11 +25,10 @@ One compiler, `omc`, builds the server from Omega source: the OpenAI-style HTTP 
 A 754B model, GLM 5.4 Compact IQ1M, on one MI300X. You need Linux on x86-64, an MI300X with 192 GB, and the model's 19 shards (162.5 GiB on disk, 183.9 GB of GPU memory).
 
 ```sh
-git clone https://github.com/drakestapleton/omega-mv && cd omega-mv
-git checkout ded69d01   # Omega 2.1.7
-seed/out/omc-x86_64 --build-app glm54-serve --target x86linux --out glm54-serve
-chmod +x glm54-serve && ./glm54-serve --self-test
-./glm54-serve --model-dir /path/to/GLM-5.4-Compact-IQ1M --port 18099 --max-tokens 512
+git clone https://github.com/drakestapleton/AMD.blood && cd AMD.blood
+sh build.sh    # fetches the Omega compiler once, then builds everything into out/
+sh check.sh    # self-tests, no GPU needed
+out/glm54-serve --model-dir /path/to/GLM-5.4-Compact-IQ1M --port 18099 --max-tokens 512
 ```
 
 Then ask it something:
@@ -88,7 +87,7 @@ Measured 2026-12-13. [Receipt](https://github.com/drakestapleton/omega-mv/blob/m
 | Qwen 3.8 27B FP8 | MI325X | `omega-serve-amd` | [104.4 tok/s, server checked live](https://github.com/drakestapleton/omega-mv/blob/main/evidence/amd-session-e-mi325x-20261212/README.md), 2026-12-12 |
 | Qwen 3.8 27B FP8 | MI300X | `omega-serve-amd` | [87.5 tok/s, server checked live](https://github.com/drakestapleton/omega-mv/blob/main/evidence/amd-session-e-mi300x-20261212/README.md), 2026-12-12 |
 
-Checked 2026-12-31 with Omega 2.1.7: both servers build and pass their self-tests, and all 19 MI300X kernel files from the hardware receipts rebuild byte for byte.
+`sh build.sh` makes both servers, the launcher and 66 GPU kernels from the source in this repo. Checked 2026-12-31 with Omega 2.1.7 on a machine with no AMD GPU: `check.sh` passes 9 of 9. Both servers pass their self-tests, and 22 kernels match the MI300X hardware receipts byte for byte.
 
 <img src="media/brand/header-how.png" alt="" width="100%">
 
@@ -111,6 +110,7 @@ flowchart LR
 
 ## More
 
+- [omega/](omega/): the full source, copied from omega-mv by [sync.sh](sync.sh) and listed in [SOURCES.sha256](SOURCES.sha256).
 - [om/gpu/glm54](https://github.com/drakestapleton/omega-mv/tree/main/om/gpu/glm54): the GLM 5.4 server.
 - [gpu/amd](https://github.com/drakestapleton/omega-mv/tree/main/gpu/amd): kernels, launcher and the Qwen 3.8 server.
 - [media/brand/](media/brand/): this page's art, drawn in Omega ([build.sh](media/brand/src/build.sh)).

@@ -1,0 +1,809 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note Pure Seeded OM-2 19-shard GGUF v3 reader and MI300X VRAM loader for GLM-5.4 (glm-loop).
+note Loads all 1,501 tensors (162.51 GiB) directly into MI300X HBM3 slabs, plus vocab, merges, and indexer types.
+
+const GG_LAYERS ulong 78
+const GG_SLOTS ulong 32
+const GG_VOCAB_CAP ulong 155000
+const GG_TOK_ARENA ulong 2097152
+const GG_TOK_HASH ulong 524288
+const GG_MRG_HASH ulong 1048576
+
+note Layer tensor slot indices (0..25)
+const S_ATTN_NORM ulong 0
+const S_Q_A ulong 1
+const S_Q_A_NORM ulong 2
+const S_Q_B ulong 3
+const S_KV_A ulong 4
+const S_KV_A_NORM ulong 5
+const S_K_B ulong 6
+const S_V_B ulong 7
+const S_ATTN_O ulong 8
+const S_FFN_NORM ulong 9
+const S_FFN_GATE ulong 10
+const S_FFN_UP ulong 11
+const S_FFN_DOWN ulong 12
+const S_EXP_GATE_INP ulong 13
+const S_EXP_BIAS ulong 14
+const S_EXP_GATE ulong 15
+const S_EXP_UP ulong 16
+const S_EXP_DOWN ulong 17
+const S_SHEXP_GATE ulong 18
+const S_SHEXP_UP ulong 19
+const S_SHEXP_DOWN ulong 20
+const S_IDX_Q_B ulong 21
+const S_IDX_K ulong 22
+const S_IDX_K_NORM_W ulong 23
+const S_IDX_K_NORM_B ulong 24
+const S_IDX_PROJ ulong 25
+
+note GGML type IDs
+const GT_F32 ulong 0
+const GT_Q8_0 ulong 8
+const GT_Q4_K ulong 12
+const GT_Q5_K ulong 13
+const GT_Q6_K ulong 14
+const GT_IQ2_XXS ulong 16
+const GT_IQ1_S ulong 19
+const GT_IQ4_XS ulong 23
+const GT_IQ1_M ulong 29
+
+note Top-level tensor VAs: 0 tok_embd, 1 out_norm, 2 out_w, 3 lg0_w, 4 lg0_b, 5 lg1_w, 6 lg1_b
+global ggTopVa ulong 8
+global ggLayVa ulong 2496
+global ggLayTy uchar 2496
+global ggIdxFull uchar 78
+global ggLoaded ulong 1
+global ggTotBytes ulong 1
+
+note Buffered GGUF file reader
+global ggFd int 1
+global ggPos ulong 1
+global ggBufPos ulong 1
+global ggBufLen ulong 1
+global ggBuf uchar 1048576
+global ggAlign ulong 1
+global ggName uchar 512
+global ggNameLen ulong 1
+global ggKey uchar 512
+global ggKeyLen ulong 1
+global ggStrBuf uchar 4096
+global ggPath uchar 1024
+global ggDir uchar 512
+global ggDirLen ulong 1
+
+note Pending shard tensor table (up to 256 tensors per shard)
+global ggTCount ulong 1
+global ggTLayer ulong 256
+global ggTSlot ulong 256
+global ggTIsTop uchar 256
+global ggTType ulong 256
+global ggTOff ulong 256
+global ggTBytes ulong 256
+
+note Tokenizer data loaded from Shard 1
+global tokArena uchar 2097152
+global tokArenaUsed ulong 1
+global tokOff uint 155000
+global tokLen ushort 155000
+global tokType uchar 155000
+global tokVocabN ulong 1
+global tokHashTab uint 524288
+global mrgKey ulong 1048576
+global mrgRank uint 1048576
+global mrgCount ulong 1
+
+text ggTPref "/GLM-5.4-Compact-IQ1M-"
+text ggTSuf "-of-00019.gguf"
+text ggKIdxTypes "glm-loop.attention.indexer.types"
+text ggKTokens "tokenizer.ggml.tokens"
+text ggKTokType "tokenizer.ggml.token_type"
+text ggKMerges "tokenizer.ggml.merges"
+text ggKAlign "general.alignment"
+
+text ggNTokEmb "token_embd.weight"
+text ggNOutNorm "output_norm.weight"
+text ggNOutW "output.weight"
+text ggNLg0W "loop_gate_0.weight"
+text ggNLg0B "loop_gate_0.bias"
+text ggNLg1W "loop_gate_1.weight"
+text ggNLg1B "loop_gate_1.bias"
+
+text ggL0 "attn_norm.weight"
+text ggL1 "attn_q_a.weight"
+text ggL2 "attn_q_a_norm.weight"
+text ggL3 "attn_q_b.weight"
+text ggL4 "attn_kv_a_mqa.weight"
+text ggL5 "attn_kv_a_norm.weight"
+text ggL6 "attn_k_b.weight"
+text ggL7 "attn_v_b.weight"
+text ggL8 "attn_output.weight"
+text ggL9 "ffn_norm.weight"
+text ggL10 "ffn_gate.weight"
+text ggL11 "ffn_up.weight"
+text ggL12 "ffn_down.weight"
+text ggL13 "ffn_gate_inp.weight"
+text ggL14 "exp_probs_b.bias"
+text ggL15 "ffn_gate_exps.weight"
+text ggL16 "ffn_up_exps.weight"
+text ggL17 "ffn_down_exps.weight"
+text ggL18 "ffn_gate_shexp.weight"
+text ggL19 "ffn_up_shexp.weight"
+text ggL20 "ffn_down_shexp.weight"
+text ggL21 "indexer.attn_q_b.weight"
+text ggL22 "indexer.attn_k.weight"
+text ggL23 "indexer.k_norm.weight"
+text ggL24 "indexer.k_norm.bias"
+text ggL25 "indexer.proj.weight"
+
+text ggTMsgShard "Loading GGUF shard "
+text ggTMsgOf "/19 ...\n"
+text ggTMsgDone "Loaded all 1501 GLM-5.4 tensors into MI300X VRAM ("
+text ggTMsgGiB " MiB)\n"
+
+fn ggFill to void
+got = pread get ggFd 0 ggBuf 0 1048576 long get ggPos 0
+if le got 0
+g4Stop 60
+end
+put ggPos 0 add get ggPos 0 ulong got
+put ggBufPos 0 0
+put ggBufLen 0 ulong got
+end
+
+fn ggU8 to ulong
+if ge get ggBufPos 0 get ggBufLen 0
+ggFill
+end
+p = get ggBufPos 0
+put ggBufPos 0 add p 1
+ret ulong get ggBuf p
+end
+
+fn ggSkip n ulong to void
+rem_n = n
+while gt rem_n 0 bound 100000000
+avail = sub get ggBufLen 0 get ggBufPos 0
+if le rem_n avail
+put ggBufPos 0 add get ggBufPos 0 rem_n
+ret
+end
+rem_n = sub rem_n avail
+put ggPos 0 add get ggPos 0 rem_n
+put ggBufPos 0 0
+put ggBufLen 0 0
+ret
+end
+end
+
+fn ggCurFilePos to ulong
+ret sub get ggPos 0 sub get ggBufLen 0 get ggBufPos 0
+end
+
+fn ggU32 to ulong
+b0 = ggU8
+b1 = ggU8
+b2 = ggU8
+b3 = ggU8
+ret or or b0 shl b1 8 or shl b2 16 shl b3 24
+end
+
+fn ggU64 to ulong
+lo = ggU32
+hi = ggU32
+ret or lo shl hi 32
+end
+
+fn ggReadKey to void
+n = ggU64
+k = ulong 0
+for i ulong n bound 65536
+c = ggU8
+if lt k 511
+put ggKey k uchar c
+k = add k 1
+end
+end
+put ggKeyLen 0 k
+end
+
+fn ggReadName to void
+n = ggU64
+k = ulong 0
+for i ulong n bound 65536
+c = ggU8
+if lt k 511
+put ggName k uchar c
+k = add k 1
+end
+end
+put ggNameLen 0 k
+end
+
+fn ggKeyEq s view uchar * to bool
+if ne get ggKeyLen 0 len s
+ret false
+end
+for i ulong len s bound 512
+if ne get ggKey i get s i
+ret false
+end
+end
+ret true
+end
+
+fn ggNameEqAt off ulong n ulong s view uchar * to bool
+if ne n len s
+ret false
+end
+for i ulong n bound 512
+if ne get ggName add off i get s i
+ret false
+end
+end
+ret true
+end
+
+fn ggSkipVal vt ulong to void
+if or or eq vt 0 eq vt 1 eq vt 7
+ggSkip 1
+ret
+end
+if or eq vt 2 eq vt 3
+ggSkip 2
+ret
+end
+if or or eq vt 4 eq vt 5 eq vt 6
+ggSkip 4
+ret
+end
+if or or eq vt 10 eq vt 11 eq vt 12
+ggSkip 8
+ret
+end
+if eq vt 8
+n = ggU64
+ggSkip n
+ret
+end
+if eq vt 9
+aty = ggU32
+al = ggU64
+if or or eq aty 0 eq aty 1 eq aty 7
+ggSkip al
+ret
+end
+if or eq aty 2 eq aty 3
+ggSkip mul al 2
+ret
+end
+if or or eq aty 4 eq aty 5 eq aty 6
+ggSkip mul al 4
+ret
+end
+if or or eq aty 10 eq aty 11 eq aty 12
+ggSkip mul al 8
+ret
+end
+for i ulong al bound 1000000
+ggSkipVal aty
+end
+ret
+end
+g4Stop 61
+end
+
+fn tokFnv1a buf view uchar * off ulong n ulong to ulong
+h = ulong 2166136261
+for i ulong n bound 4096
+h = xor h ulong get buf add off i
+h = and mul and h 0xffffffff 16777619 0xffffffff
+end
+ret h
+end
+
+fn tokInsertHash id ulong off ulong n ulong to void
+h = and tokFnv1a tokArena off n sub GG_TOK_HASH 1
+for p ulong GG_TOK_HASH bound 524288
+cur = get tokHashTab h
+if eq cur 0
+put tokHashTab h uint add id 1
+ret
+end
+h = and add h 1 sub GG_TOK_HASH 1
+end
+g4Stop 62
+end
+
+fn tokLookup buf view uchar * off ulong n ulong to long
+h = and tokFnv1a buf off n sub GG_TOK_HASH 1
+for p ulong GG_TOK_HASH bound 524288
+cur = get tokHashTab h
+if eq cur 0
+ret -1
+end
+id = sub ulong cur 1
+if eq ulong get tokLen id n
+ao = ulong get tokOff id
+eqv = true
+for j ulong n bound 4096
+if ne get tokArena add ao j get buf add off j
+eqv = false
+break
+end
+end
+if eqv
+ret long id
+end
+end
+h = and add h 1 sub GG_TOK_HASH 1
+end
+ret -1
+end
+
+fn mrgHash key ulong to ulong
+lo = and key 0xffffffff
+hi = shr key 32
+x = xor lo mul hi 2654435761
+x = xor x shr x 16
+ret and mul and x 0xffffffff 2246822519 sub GG_MRG_HASH 1
+end
+
+fn mrgInsert a ulong b ulong rank ulong to void
+key = add or shl a 24 b 1
+h = mrgHash key
+for p ulong GG_MRG_HASH bound 1048576
+cur = get mrgKey h
+if eq cur 0
+put mrgKey h key
+put mrgRank h uint rank
+ret
+end
+if eq cur key
+ret
+end
+h = and add h 1 sub GG_MRG_HASH 1
+end
+g4Stop 63
+end
+
+fn mrgLookup a ulong b ulong to long
+key = add or shl a 24 b 1
+h = mrgHash key
+for p ulong GG_MRG_HASH bound 1048576
+cur = get mrgKey h
+if eq cur 0
+ret -1
+end
+if eq cur key
+ret long get mrgRank h
+end
+h = and add h 1 sub GG_MRG_HASH 1
+end
+ret -1
+end
+
+fn ggLoadTokens to void
+aty = ggU32
+al = ggU64
+if or ne aty 8 gt al GG_VOCAB_CAP
+g4Stop 64
+end
+put tokVocabN 0 al
+used = ulong 0
+for id ulong al bound 155000
+sl = ggU64
+if gt add used sl GG_TOK_ARENA
+g4Stop 65
+end
+put tokOff id uint used
+put tokLen id ushort sl
+for j ulong sl bound 4096
+put tokArena add used j uchar ggU8
+end
+tokInsertHash id used sl
+used = add used sl
+end
+put tokArenaUsed 0 used
+end
+
+fn ggLoadTokTypes to void
+aty = ggU32
+al = ggU64
+if or ne aty 5 gt al GG_VOCAB_CAP
+g4Stop 66
+end
+for id ulong al bound 155000
+v = ggU32
+put tokType id uchar and v 255
+end
+end
+
+fn ggLoadMerges to void
+aty = ggU32
+al = ggU64
+if ne aty 8
+g4Stop 67
+end
+put mrgCount 0 al
+for r ulong al bound 400000
+sl = ggU64
+if gt sl 4096
+ggSkip sl
+continue
+end
+sp = ulong 999999
+for j ulong sl bound 4096
+c = ggU8
+put ggStrBuf j uchar c
+if and eq c 32 eq sp 999999
+sp = j
+end
+end
+if lt sp sl
+ia = tokLookup ggStrBuf 0 sp
+ib = tokLookup ggStrBuf add sp 1 sub sub sl sp 1
+if and ge ia 0 ge ib 0
+mrgInsert ulong ia ulong ib r
+end
+end
+end
+end
+
+fn ggLoadIdxTypes to void
+aty = ggU32
+al = ggU64
+if ne al GG_LAYERS
+g4Stop 68
+end
+for i ulong al bound 78
+put ggIdxFull i uchar ggU8
+end
+end
+
+fn ggTensorBytes nel ulong tt ulong to ulong
+if eq tt GT_F32
+ret mul nel 4
+end
+if eq tt GT_Q8_0
+ret mul div nel 32 34
+end
+if eq tt GT_Q4_K
+ret mul div nel 256 144
+end
+if eq tt GT_Q5_K
+ret mul div nel 256 176
+end
+if eq tt GT_Q6_K
+ret mul div nel 256 210
+end
+if eq tt GT_IQ4_XS
+ret mul div nel 256 136
+end
+if eq tt GT_IQ2_XXS
+ret mul div nel 256 66
+end
+if eq tt GT_IQ1_S
+ret mul div nel 256 50
+end
+if eq tt GT_IQ1_M
+ret mul div nel 256 56
+end
+g4Stop add 200 tt
+ret 0
+end
+
+fn ggMatchLayerSlot off ulong n ulong to long
+if ggNameEqAt off n ggL0
+ret long S_ATTN_NORM
+end
+if ggNameEqAt off n ggL1
+ret long S_Q_A
+end
+if ggNameEqAt off n ggL2
+ret long S_Q_A_NORM
+end
+if ggNameEqAt off n ggL3
+ret long S_Q_B
+end
+if ggNameEqAt off n ggL4
+ret long S_KV_A
+end
+if ggNameEqAt off n ggL5
+ret long S_KV_A_NORM
+end
+if ggNameEqAt off n ggL6
+ret long S_K_B
+end
+if ggNameEqAt off n ggL7
+ret long S_V_B
+end
+if ggNameEqAt off n ggL8
+ret long S_ATTN_O
+end
+if ggNameEqAt off n ggL9
+ret long S_FFN_NORM
+end
+if ggNameEqAt off n ggL10
+ret long S_FFN_GATE
+end
+if ggNameEqAt off n ggL11
+ret long S_FFN_UP
+end
+if ggNameEqAt off n ggL12
+ret long S_FFN_DOWN
+end
+if ggNameEqAt off n ggL13
+ret long S_EXP_GATE_INP
+end
+if ggNameEqAt off n ggL14
+ret long S_EXP_BIAS
+end
+if ggNameEqAt off n ggL15
+ret long S_EXP_GATE
+end
+if ggNameEqAt off n ggL16
+ret long S_EXP_UP
+end
+if ggNameEqAt off n ggL17
+ret long S_EXP_DOWN
+end
+if ggNameEqAt off n ggL18
+ret long S_SHEXP_GATE
+end
+if ggNameEqAt off n ggL19
+ret long S_SHEXP_UP
+end
+if ggNameEqAt off n ggL20
+ret long S_SHEXP_DOWN
+end
+if ggNameEqAt off n ggL21
+ret long S_IDX_Q_B
+end
+if ggNameEqAt off n ggL22
+ret long S_IDX_K
+end
+if ggNameEqAt off n ggL23
+ret long S_IDX_K_NORM_W
+end
+if ggNameEqAt off n ggL24
+ret long S_IDX_K_NORM_B
+end
+if ggNameEqAt off n ggL25
+ret long S_IDX_PROJ
+end
+ret -1
+end
+
+fn ggClassify idx ulong to void
+n = get ggNameLen 0
+if ggNameEqAt 0 n ggNTokEmb
+put ggTIsTop idx 1
+put ggTSlot idx 0
+ret
+end
+if ggNameEqAt 0 n ggNOutNorm
+put ggTIsTop idx 1
+put ggTSlot idx 1
+ret
+end
+if ggNameEqAt 0 n ggNOutW
+put ggTIsTop idx 1
+put ggTSlot idx 2
+ret
+end
+if ggNameEqAt 0 n ggNLg0W
+put ggTIsTop idx 1
+put ggTSlot idx 3
+ret
+end
+if ggNameEqAt 0 n ggNLg0B
+put ggTIsTop idx 1
+put ggTSlot idx 4
+ret
+end
+if ggNameEqAt 0 n ggNLg1W
+put ggTIsTop idx 1
+put ggTSlot idx 5
+ret
+end
+if ggNameEqAt 0 n ggNLg1B
+put ggTIsTop idx 1
+put ggTSlot idx 6
+ret
+end
+note Must start with "blk."
+if lt n 6
+put ggTIsTop idx 2
+ret
+end
+if or or ne get ggName 0 98 ne get ggName 1 108 or ne get ggName 2 107 ne get ggName 3 46
+put ggTIsTop idx 2
+ret
+end
+p = ulong 4
+il = ulong 0
+while lt p n bound 8
+cp = get ggName p
+if or lt cp 48 gt cp 57
+break
+end
+il = add mul il 10 ulong sub cp 48
+p = add p 1
+end
+if ge p n
+put ggTIsTop idx 2
+ret
+end
+if or ne get ggName p 46 ge il GG_LAYERS
+put ggTIsTop idx 2
+ret
+end
+p = add p 1
+sl = ggMatchLayerSlot p sub n p
+if lt sl 0
+put ggTIsTop idx 2
+ret
+end
+put ggTIsTop idx 0
+put ggTLayer idx il
+put ggTSlot idx ulong sl
+end
+
+fn ggBuildShardPath shard ulong to ulong
+p = ulong 0
+dl = get ggDirLen 0
+for i ulong dl bound 512
+put ggPath i get ggDir i
+end
+p = dl
+for i ulong len ggTPref bound 64
+put ggPath add p i get ggTPref i
+end
+p = add p len ggTPref
+note 5-digit zero-padded shard number 00001..00019
+put ggPath p 48
+put ggPath add p 1 48
+put ggPath add p 2 48
+put ggPath add p 3 uchar add 48 div shard 10
+put ggPath add p 4 uchar add 48 rem shard 10
+p = add p 5
+for i ulong len ggTSuf bound 64
+put ggPath add p i get ggTSuf i
+end
+ret add p len ggTSuf
+end
+
+fn ggPreadAll fd int foff ulong n ulong to void
+got = ulong 0
+while lt got n bound 1024
+r = pread fd g4Io got sub n got long add foff got
+if le r 0
+g4Stop 71
+end
+got = add got ulong r
+end
+end
+
+fn ggLoadShard shard ulong to void
+g4Str 2 ggTMsgShard
+g4PutU 2 shard
+g4Str 2 ggTMsgOf
+pl = ggBuildShardPath shard
+fd = fopen ggPath 0 pl 0 0
+if lt fd 0
+g4Stop 70
+end
+put ggFd 0 int fd
+put ggPos 0 0
+put ggBufPos 0 0
+put ggBufLen 0 0
+put ggAlign 0 32
+m = ggU32
+if ne m 0x46554747
+g4Stop 72
+end
+ver = ggU32
+if ne ver 3
+g4Stop 73
+end
+nt = ggU64
+nkv = ggU64
+if gt nt 256
+g4Stop 74
+end
+for i ulong nkv bound 256
+ggReadKey
+vt = ggU32
+if and eq shard 1 ggKeyEq ggKIdxTypes
+ggLoadIdxTypes
+continue
+end
+if and eq shard 1 ggKeyEq ggKTokens
+ggLoadTokens
+continue
+end
+if and eq shard 1 ggKeyEq ggKTokType
+ggLoadTokTypes
+continue
+end
+if and eq shard 1 ggKeyEq ggKMerges
+ggLoadMerges
+continue
+end
+if ggKeyEq ggKAlign
+if eq vt 4
+put ggAlign 0 ggU32
+continue
+end
+end
+ggSkipVal vt
+end
+put ggTCount 0 nt
+for i ulong nt bound 256
+ggReadName
+nd = ggU32
+nel = ulong 1
+for d ulong nd bound 8
+nel = mul nel ggU64
+end
+tt = ggU32
+off = ggU64
+put ggTType i tt
+put ggTOff i off
+put ggTBytes i ggTensorBytes nel tt
+ggClassify i
+end
+al = get ggAlign 0
+curp = ggCurFilePos
+data_start = mul div add curp sub al 1 al al
+note Stream each tensor directly from NVMe into MI300X VRAM slabs!
+for i ulong nt bound 256
+kind = get ggTIsTop i
+if eq kind 2
+continue
+end
+nb = get ggTBytes i
+va = g4Alloc nb
+foff = add data_start get ggTOff i
+d = ulong 0
+while lt d nb bound 1024
+c = sub nb d
+if gt c 16777216
+c = 16777216
+end
+ggPreadAll int fd add foff d c
+g4UpIo d c
+d = add d c
+end
+if eq kind 1
+put ggTopVa get ggTSlot i va
+else
+idx = add mul get ggTLayer i GG_SLOTS get ggTSlot i
+put ggLayVa idx va
+put ggLayTy idx uchar get ggTType i
+end
+put ggLoaded 0 add get ggLoaded 0 1
+put ggTotBytes 0 add get ggTotBytes 0 nb
+end
+r = fclose int fd
+end
+
+fn ggLoadAll dir view uchar * dlen ulong to void
+for i ulong dlen bound 512
+put ggDir i get dir i
+end
+put ggDirLen 0 dlen
+put ggLoaded 0 0
+put ggTotBytes 0 0
+for s ulong 19
+ggLoadShard add s 1
+end
+if ne get ggLoaded 0 1501
+g4Stop 75
+end
+g4Str 2 ggTMsgDone
+g4PutU 2 div get ggTotBytes 0 1048576
+g4Str 2 ggTMsgGiB
+end

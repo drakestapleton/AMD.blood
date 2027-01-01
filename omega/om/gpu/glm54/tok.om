@@ -1,0 +1,407 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note Pure Seeded OM-2 GPT-2 byte-level BPE tokenizer and GLM-5.4 chat formatter.
+note Backed directly by vocab and merges loaded from GGUF Shard 1 (gguf.om).
+
+const TOK_EOS ulong 154820
+const TOK_GMASK ulong 154822
+const TOK_SOP ulong 154824
+const TOK_SYS ulong 154826
+const TOK_USR ulong 154827
+const TOK_AST ulong 154828
+const TOK_OBS ulong 154829
+const TOK_THINK ulong 154841
+const TOK_ENDTHINK ulong 154842
+
+global b2uId uint 256
+global u2bVal short 512
+global tokOutIds uint 16384
+global tokOutN ulong 1
+global tokWork uint 4096
+global tokTmp uchar 4096
+global decBuf uchar 131072
+global decLen ulong 1
+
+text tkSp0 "<|endoftext|>"
+text tkSp1 "[gMASK]"
+text tkSp2 "<sop>"
+text tkSp3 "<|system|>"
+text tkSp4 "<|user|>"
+text tkSp5 "<|assistant|>"
+text tkSp6 "<|observation|>"
+text tkSp7 "<think>"
+text tkSp8 "</think>"
+text tkSp9 "<tool_call>"
+text tkSp10 "</tool_call>"
+text tkSp11 "<tool_response>"
+text tkSp12 "</tool_response>"
+text tkSp13 "<arg_key>"
+text tkSp14 "</arg_key>"
+text tkSp15 "<arg_value>"
+text tkSp16 "</arg_value>"
+text tkSp17 "/nothink"
+
+fn tokIsDirect b ulong to bool
+if and ge b 33 le b 126
+ret true
+end
+if and ge b 161 le b 172
+ret true
+end
+if and ge b 174 le b 255
+ret true
+end
+ret false
+end
+
+fn tokInitBpe to void
+for i ulong 512
+put u2bVal i -1
+end
+n = ulong 0
+for b ulong 256
+cp = ulong 0
+if tokIsDirect b
+cp = b
+else
+cp = add 256 n
+n = add n 1
+end
+put u2bVal cp short b
+note Encode Unicode codepoint cp to UTF-8 in tokTmp and look up single-byte token ID
+ml = ulong 0
+if lt cp 128
+put tokTmp 0 uchar cp
+ml = 1
+else
+put tokTmp 0 uchar or 0xc0 shr cp 6
+put tokTmp 1 uchar or 0x80 and cp 63
+ml = 2
+end
+id = tokLookup tokTmp 0 ml
+if lt id 0
+g4Stop 80
+end
+put b2uId b uint id
+end
+end
+
+fn tokMatchAt buf view uchar * pos ulong n ulong pat view uchar * to bool
+pl = len pat
+if gt add pos pl n
+ret false
+end
+for i ulong pl bound 64
+if ne get buf add pos i get pat i
+ret false
+end
+end
+ret true
+end
+
+note Check if buf[pos..n) starts with a GLM-5.4 special token; returns token ID or -1, writes matched len into out_len[0]
+fn tokMatchSpecial buf view uchar * pos ulong n ulong out_len edit ulong * to long
+if tokMatchAt buf pos n tkSp0
+put out_len 0 len tkSp0
+ret 154820
+end
+if tokMatchAt buf pos n tkSp1
+put out_len 0 len tkSp1
+ret 154822
+end
+if tokMatchAt buf pos n tkSp2
+put out_len 0 len tkSp2
+ret 154824
+end
+if tokMatchAt buf pos n tkSp3
+put out_len 0 len tkSp3
+ret 154826
+end
+if tokMatchAt buf pos n tkSp4
+put out_len 0 len tkSp4
+ret 154827
+end
+if tokMatchAt buf pos n tkSp5
+put out_len 0 len tkSp5
+ret 154828
+end
+if tokMatchAt buf pos n tkSp6
+put out_len 0 len tkSp6
+ret 154829
+end
+if tokMatchAt buf pos n tkSp7
+put out_len 0 len tkSp7
+ret 154841
+end
+if tokMatchAt buf pos n tkSp8
+put out_len 0 len tkSp8
+ret 154842
+end
+if tokMatchAt buf pos n tkSp9
+put out_len 0 len tkSp9
+ret 154843
+end
+if tokMatchAt buf pos n tkSp10
+put out_len 0 len tkSp10
+ret 154844
+end
+if tokMatchAt buf pos n tkSp11
+put out_len 0 len tkSp11
+ret 154845
+end
+if tokMatchAt buf pos n tkSp12
+put out_len 0 len tkSp12
+ret 154846
+end
+if tokMatchAt buf pos n tkSp13
+put out_len 0 len tkSp13
+ret 154847
+end
+if tokMatchAt buf pos n tkSp14
+put out_len 0 len tkSp14
+ret 154848
+end
+if tokMatchAt buf pos n tkSp15
+put out_len 0 len tkSp15
+ret 154849
+end
+if tokMatchAt buf pos n tkSp16
+put out_len 0 len tkSp16
+ret 154850
+end
+if tokMatchAt buf pos n tkSp17
+put out_len 0 len tkSp17
+ret 154851
+end
+ret -1
+end
+
+fn tokIsAlpha c uchar to bool
+if and ge c 65 le c 90
+ret true
+end
+if and ge c 97 le c 122
+ret true
+end
+if ge c 128
+ret true
+end
+ret false
+end
+
+fn tokIsDigit c uchar to bool
+ret and ge c 48 le c 57
+end
+
+note Run exact lowest-rank BPE merges on buf[start..start+clen) and append resulting IDs to tokOutIds
+fn tokBpeChunk buf view uchar * start ulong clen ulong to void
+if eq clen 0
+ret
+end
+m = clen
+if gt m 4096
+m = 4096
+end
+for i ulong m bound 4096
+put tokWork i get b2uId ulong get buf add start i
+end
+while gt m 1 bound 4096
+best_r = ulong 0xffffffff
+best_i = ulong 999999
+for i ulong sub m 1 bound 4096
+r = mrgLookup ulong get tokWork i ulong get tokWork add i 1
+if ge r 0
+if lt ulong r best_r
+best_r = ulong r
+best_i = i
+end
+end
+end
+if eq best_i 999999
+break
+end
+ia = ulong get tokWork best_i
+ib = ulong get tokWork add best_i 1
+oa = ulong get tokOff ia
+la = ulong get tokLen ia
+ob = ulong get tokOff ib
+lb = ulong get tokLen ib
+for j ulong la bound 2048
+put tokTmp j get tokArena add oa j
+end
+for j ulong lb bound 2048
+put tokTmp add la j get tokArena add ob j
+end
+nid = tokLookup tokTmp 0 add la lb
+if lt nid 0
+break
+end
+put tokWork best_i uint nid
+for j ulong sub sub m best_i 2 bound 4096
+put tokWork add add best_i 1 j get tokWork add add best_i 2 j
+end
+m = sub m 1
+end
+for i ulong m bound 4096
+outn = get tokOutN 0
+if lt outn 16384
+put tokOutIds outn get tokWork i
+put tokOutN 0 add outn 1
+end
+end
+end
+
+note Encode UTF-8 text buf[off..off+n) into tokOutIds (appends to current tokOutN)
+fn tokEncodeAppend buf view uchar * off ulong n ulong to void
+endp = add off n
+p = off
+mlen = new ulong 1 0
+while lt p endp bound 65536
+sp = tokMatchSpecial buf p endp mlen
+if ge sp 0
+outn = get tokOutN 0
+if lt outn 16384
+put tokOutIds outn uint sp
+put tokOutN 0 add outn 1
+end
+p = add p get mlen 0
+continue
+end
+note Pre-tokenize chunk (GLM-4/GPT-2 word/number/newline/punct rules)
+c0 = get buf p
+q = add p 1
+if or eq c0 10 eq c0 13
+while lt q endp bound 64
+cq = get buf q
+if and ne cq 10 ne cq 13
+break
+end
+q = add q 1
+end
+else
+if eq c0 32
+has_a = false
+if lt q endp
+has_a = tokIsAlpha get buf q
+end
+if has_a
+q = add q 1
+while lt q endp bound 256
+if not tokIsAlpha get buf q
+break
+end
+q = add q 1
+end
+else
+while lt q endp bound 64
+if ne get buf q 32
+break
+end
+q = add q 1
+end
+end
+else
+if tokIsAlpha c0
+while lt q endp bound 256
+if not tokIsAlpha get buf q
+break
+end
+q = add q 1
+end
+else
+if tokIsDigit c0
+while lt q endp bound 3
+if not tokIsDigit get buf q
+break
+end
+q = add q 1
+end
+end
+end
+end
+end
+note Do not swallow a special token start inside a chunk
+tokBpeChunk buf p sub q p
+p = q
+end
+end
+
+fn tokReset to void
+put tokOutN 0 0
+end
+
+fn tokPushId id ulong to void
+outn = get tokOutN 0
+if lt outn 16384
+put tokOutIds outn uint id
+put tokOutN 0 add outn 1
+end
+end
+
+note Decode single token ID to raw UTF-8 bytes appended into decBuf (updates decLen)
+fn tokDecodeAppend tid ulong to void
+if ge tid get tokVocabN 0
+ret
+end
+ao = ulong get tokOff tid
+al = ulong get tokLen tid
+note Special/control tokens (type==3 or type==4): emit literal UTF-8 bytes without GPT-2 unmapping
+tt = get tokType tid
+if or eq tt 3 eq tt 4
+for i ulong al bound 256
+dl = get decLen 0
+if lt dl 131072
+put decBuf dl get tokArena add ao i
+put decLen 0 add dl 1
+end
+end
+ret
+end
+i = ulong 0
+while lt i al bound 1024
+b0 = ulong get tokArena add ao i
+cp = ulong 0
+if lt b0 128
+cp = b0
+i = add i 1
+else
+if and eq and b0 0xe0 0xc0 lt add i 1 al
+b1 = ulong get tokArena add add ao i 1
+cp = or shl and b0 31 6 and b1 63
+i = add i 2
+else
+dl = get decLen 0
+if lt dl 131072
+put decBuf dl uchar b0
+put decLen 0 add dl 1
+end
+i = add i 1
+continue
+end
+end
+if lt cp 512
+rb = get u2bVal cp
+if ge rb 0
+dl = get decLen 0
+if lt dl 131072
+put decBuf dl uchar rb
+put decLen 0 add dl 1
+end
+continue
+end
+end
+note Fallback raw emit
+dl = get decLen 0
+if lt dl 131072
+put decBuf dl uchar b0
+put decLen 0 add dl 1
+end
+end
+end
+
+fn tokIsStop id ulong to bool
+if or eq id TOK_EOS or eq id TOK_USR eq id TOK_OBS
+ret true
+end
+ret false
+end

@@ -1,0 +1,14 @@
+# Paths copied from omega-mv by sync.sh.
+om/gpu/glm54
+:(exclude)om/gpu/glm54/qualify_hotaisle_gpus.sh
+gpu/amd/README.md
+gpu/amd/card.tsv
+gpu/amd/gfx942
+gpu/amd/gfx1201
+gpu/amd/kfd
+gpu/amd/plan-gen
+gpu/amd/serve
+gpu/amd/tests/amd-exec
+gpu/spark/vendors/amd
+gpu/targets.om
+LICENSE

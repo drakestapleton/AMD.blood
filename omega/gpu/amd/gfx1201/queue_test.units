@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+raw gpu/amd/kfd/launch/common.om
+raw gpu/amd/kfd/launch/elf.om
+raw gpu/amd/kfd/launch/device.om
+raw gpu/amd/kfd/launch/dispatch.om
+raw gpu/amd/kfd/cli.om
+raw gpu/amd/gfx1201/queue_test.om

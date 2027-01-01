@@ -1,0 +1,445 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note AMD GPU through the Linux kernel driver (/dev/kfd) for the Nano engine: device, memory, one AQL queue, direct kernel ioctl path.
+note Record layouts follow linux/kfd_ioctl.h and amd_hsa_queue.h; the save-area sizes follow gpu/amd/kfd/launch-moe/device.om.
+
+const A5_RING ulong 4096
+const A5_VRAM uint 0xa0000001
+const A5_CODE uint 0xe0000001
+const A5_HOST uint 0xa6000002
+const A5_ARGS uint 0xa4000002
+const A5_RINGF uint 0xe6000002
+
+global a5Fd int 2
+global a5Gpu ulong 1
+global a5GfxVer ulong 1
+global a5Prop ulong 8
+global a5H uchar 88
+global a5Id uchar 4
+global a5Path uchar 128
+global a5File uchar 4096
+global a5FileN ulong 1
+global a5Q long 5
+global a5Bell long 1
+global a5BellOff ulong 1
+global a5Sent ulong 1
+global a5Pk uchar 262144
+global a5Ka uchar 262144
+global a5N ulong 1
+global a5Ap ulong 2
+
+text a5TNode "/sys/class/kfd/kfd/topology/nodes/"
+text a5TProp "/properties"
+text a5TGid "/gpu_id"
+text a5TRen "/dev/dri/renderD"
+text a5TKfd "/dev/kfd"
+text a5TErr "AMD GPU error "
+text a5TAt " at step "
+text a5TNo "no AMD gfx942/gfx950 GPU found\n"
+text a5TWait "the GPU did not finish within 30 seconds\n"
+text a5PGfx "gfx_target_version"
+text a5PMin "drm_render_minor"
+text a5PSimd "simd_count"
+text a5PCu "simd_per_cu"
+text a5PArr "array_count"
+text a5PEng "simd_arrays_per_engine"
+text a5PXcc "num_xcc"
+text a5PWave "max_waves_per_simd"
+
+fn a5Say v ulong to void
+b = new uchar 24 0
+p = ulong 24
+x = v
+while or eq p 24 gt x 0 bound 24
+p = sub p 1
+put b p uchar add 48 rem x 10
+x = div x 10
+end
+k = write 2 b p sub 24 p
+end
+
+fn a5Ok r long wh ulong to long
+if lt r 0
+k = write 2 a5TErr 0 len a5TErr
+a5Say ulong neg r
+k = write 2 a5TAt 0 len a5TAt
+a5Say wh
+put a5File 0 10
+k = write 2 a5File 0 1
+exit 1
+end
+ret r
+end
+
+fn a5Zero to void
+for i ulong 88
+put a5H i 0
+end
+end
+
+fn a5Set off ulong width ulong v ulong to void
+for i ulong width
+put a5H add off i uchar and shr v mul i 8 255
+end
+end
+
+fn a5Get off ulong width ulong to ulong
+v = ulong 0
+for i ulong width
+v = or v shl ulong get a5H add off i mul i 8
+end
+ret v
+end
+
+fn a5Add p ulong s view uchar * to ulong
+for i ulong len s bound 100
+put a5Path add p i get s i
+end
+ret add p len s
+end
+
+fn a5AddNum p ulong v ulong to ulong
+q = p
+if ge v 100
+put a5Path q uchar add 48 div v 100
+q = add q 1
+end
+if ge v 10
+put a5Path q uchar add 48 rem div v 10 10
+q = add q 1
+end
+put a5Path q uchar add 48 rem v 10
+ret add q 1
+end
+
+fn a5Read n ulong to bool
+fd = fopen a5Path 0 n 0 0
+if lt fd 0
+ret false
+end
+got = ulong 0
+while lt got 4096 bound 4096
+r = read int fd a5File got sub 4096 got
+if le r 0
+break
+end
+got = add got ulong r
+end
+k = fclose int fd
+put a5FileN 0 got
+ret gt got 0
+end
+
+fn a5NumAt p ulong to ulong
+q = p
+v = ulong 0
+while lt q get a5FileN 0 bound 4096
+c = get a5File q
+if or lt c 48 gt c 57
+break
+end
+v = add mul v 10 ulong sub c 48
+q = add q 1
+end
+ret v
+end
+
+note Value of "key value" on its aqo line, 0 when the key is absent.
+fn a5Key s view uchar * to ulong
+p = ulong 0
+n = get a5FileN 0
+m = len s
+while lt add p m n bound 4096
+hit = eq get a5File add p m 32
+if hit
+for i ulong m bound 100
+if ne get a5File add p i get s i
+hit = false
+break
+end
+end
+end
+if hit
+ret a5NumAt add add p m 1
+end
+while and lt p sub n 1 ne get a5File p 10 bound 4096
+p = add p 1
+end
+p = add p 1
+end
+ret 0
+end
+
+note The first gfx942 (MI300X/MI325X) or gfx950 (MI355X) node.
+fn a5Find to bool
+for nd ulong 64
+p = a5AddNum a5Add 0 a5TNode nd
+if not a5Read a5Add p a5TGid
+continue
+end
+id = a5NumAt 0
+if eq id 0
+continue
+end
+if not a5Read a5Add p a5TProp
+continue
+end
+gv = a5Key a5PGfx
+if and ne gv 90402 ne gv 90500
+continue
+end
+put a5Gpu 0 id
+put a5GfxVer 0 gv
+put a5Prop 0 a5Key a5PMin
+put a5Prop 1 a5Key a5PSimd
+put a5Prop 2 a5Key a5PCu
+put a5Prop 3 a5Key a5PArr
+put a5Prop 4 a5Key a5PEng
+put a5Prop 5 a5Key a5PXcc
+put a5Prop 6 a5Key a5PWave
+ret true
+end
+ret false
+end
+
+note GPU and CPU visible memory. Returns its handle; mapaddr of it is valid on both sides.
+fn a5New bytes ulong flags uint to long
+sz = mul div add bytes 4095 4096 4096
+h = a5Ok kfdres sz 1
+a5Zero
+a5Set 8 8 sz
+a5Set 32 4 get a5Gpu 0
+a5Set 36 4 ulong flags
+r = a5Ok kfdctl get a5Fd 0 3223866134 a5H 0 40 h 2
+kh = a5Get 16 8
+moff = a5Get 24 8
+a5Zero
+a5Set 0 8 kh
+a5Set 16 4 1
+r = a5Ok kfdctl get a5Fd 0 3222817560 a5H 0 24 a5Id 0 4 3
+r = a5Ok mapbind h get a5Fd 1 moff 3 4
+ret h
+end
+
+fn a5Fill h long bytes ulong to void
+for i ulong 262144
+put a5Ka i 0
+end
+d = ulong 0
+while lt d bytes bound 65536
+n = sub bytes d
+if gt n 262144
+n = 262144
+end
+r = a5Ok mapwrite h d a5Ka 0 n 5
+d = add d n
+end
+end
+
+fn a5Aper to void
+note A zero count asks for the number of devices; newer drivers refuse a larger one.
+a5Zero
+r = a5Ok kfdctl get a5Fd 0 3222293268 a5H 0 16 a5Id 0 0 6
+n = a5Get 8 4
+h = a5Ok mapnew -1 0 4096 3 34 6
+a5Zero
+a5Set 8 4 n
+r = a5Ok kfdctl get a5Fd 0 3222293268 a5H 0 16 h 0 4096 7
+n = a5Get 8 4
+for i ulong n bound 64
+b = mul i 56
+if eq mapget h add b 48 4 get a5Gpu 0
+put a5Ap 0 shr mapget h b 8 32
+put a5Ap 1 shr mapget h add b 16 8 32
+end
+end
+r = mapdrop h
+end
+
+fn a5Up n ulong a ulong to ulong
+ret mul div add n sub a 1 a a
+end
+
+fn a5Queue to void
+xcc = get a5Prop 5
+cu = div div get a5Prop 1 get a5Prop 2 xcc
+waves = mul cu 40
+most = mul div div get a5Prop 3 get a5Prop 4 get a5Prop 4 512
+if lt most waves
+waves = most
+end
+ctl = a5Up add 40 add mul waves 8 8 4096
+wg = a5Up mul cu add add ulong 0x80000 0x4000 add ulong 0x10000 0x1000 4096
+save = add ctl wg
+dbg = a5Up mul waves 32 64
+ring = a5New mul A5_RING 64 A5_RINGF
+idle = a5New 4096 A5_HOST
+aqo = a5New 4096 A5_HOST
+area = a5New mul add save dbg xcc 0xe4000002
+done = a5New 4096 A5_HOST
+args = a5New mul A5_RING 64 A5_ARGS
+put a5Q 0 ring
+put a5Q 1 aqo
+put a5Q 2 done
+put a5Q 3 args
+a5Fill ring mul A5_RING 64
+a5Fill idle 4096
+a5Fill aqo 4096
+a5Fill area mul add save dbg xcc
+a5Fill done 4096
+r = mapset idle 0 8 1
+r = mapset aqo 4 4 1
+r = mapset aqo 8 8 mapaddr ring
+r = mapset aqo 24 4 A5_RING
+r = mapset aqo 32 8 18446744073709551615
+r = mapset aqo 64 4 get a5Ap 0
+r = mapset aqo 68 4 get a5Ap 1
+r = mapset aqo 72 4 sub div get a5Prop 1 get a5Prop 2 1
+r = mapset aqo 76 4 sub mul get a5Prop 6 get a5Prop 2 1
+r = mapset aqo 136 4 128
+r = mapset aqo 180 4 2
+r = mapset aqo 192 8 mapaddr idle
+r = mapset done 0 8 1
+r = mapset done 8 8 1
+for i ulong xcc bound 64
+p = mul i save
+r = mapset area add p 16 4 mul sub xcc i save
+r = mapset area add p 20 4 mul dbg xcc
+end
+for i ulong A5_RING
+r = mapset ring mul i 64 4 1
+end
+a5Zero
+a5Set 32 4 mul A5_RING 64
+a5Set 36 4 get a5Gpu 0
+a5Set 40 4 2
+a5Set 44 4 100
+a5Set 48 4 7
+a5Set 80 4 save
+a5Set 84 4 ctl
+r = a5Ok kfdctl get a5Fd 0 3227011842 a5H 0 88 ring aqo aqo long 0 area 8
+r = mapset aqo 32 8 a5Get 52 4
+bo = a5Get 24 8
+put a5BellOff 0 rem bo 8192
+put a5Bell 0 a5Ok kfdmap get a5Fd 0 sub bo rem bo 8192 8192 9
+end
+
+fn a5Open to void
+if not a5Find
+k = write 2 a5TNo 0 len a5TNo
+exit 1
+end
+for i ulong 4
+put a5Id i uchar and shr get a5Gpu 0 mul i 8 255
+end
+n = a5Add 0 a5TKfd
+put a5Fd 0 int a5Ok fopen a5Path 0 n 2 0 10
+n = a5AddNum a5Add 0 a5TRen get a5Prop 0
+put a5Fd 1 int a5Ok fopen a5Path 0 n 2 0 11
+a5Zero
+a5Set 0 4 ulong get a5Fd 1
+a5Set 4 4 get a5Gpu 0
+r = a5Ok kfdctl get a5Fd 0 1074285333 a5H 0 8 12
+a5Aper
+a5Queue
+end
+
+fn a5P4 p ulong v ulong to void
+put a5Pk p uchar and v 255
+put a5Pk add p 1 uchar and shr v 8 255
+put a5Pk add p 2 uchar and shr v 16 255
+put a5Pk add p 3 uchar and shr v 24 255
+end
+
+fn a5P8 p ulong v ulong to void
+a5P4 p and v 0xffffffff
+a5P4 add p 4 shr v 32
+end
+
+note Add one launch to the batch. Its arguments are already at a5Ka[64 * a5N].
+note wait: do not start before everything ahead of it is done.
+fn a5Launch code ulong lds ulong wg ulong gx ulong gy ulong wait bool to void
+i = get a5N 0
+p = mul i 64
+hd = ulong 0x00020a02
+if wait
+hd = ulong 0x00020b02
+end
+a5P4 p hd
+a5P4 add p 4 or wg 65536
+a5P4 add p 8 1
+a5P4 add p 12 mul gx wg
+a5P4 add p 16 gy
+a5P4 add p 20 1
+a5P4 add p 24 0
+a5P4 add p 28 lds
+a5P8 add p 32 code
+slot = rem add get a5Sent 0 i A5_RING
+a5P8 add p 40 add mapaddr get a5Q 3 mul slot 64
+a5P8 add p 48 0
+a5P8 add p 56 0
+put a5N 0 add i 1
+end
+
+fn a5Part h long src bool a ulong n ulong to void
+s0 = rem get a5Sent 0 A5_RING
+m = sub A5_RING s0
+if gt m n
+m = n
+end
+if src
+r = a5Ok mapwrite h mul s0 64 a5Pk 0 mul m 64 13
+if lt m n
+r = a5Ok mapwrite h 0 a5Pk mul m 64 mul sub n m 64 13
+end
+else
+r = a5Ok mapwrite h mul s0 64 a5Ka 0 mul m 64 13
+if lt m n
+r = a5Ok mapwrite h 0 a5Ka mul m 64 mul sub n m 64 13
+end
+end
+end
+
+note Hand the batch to the GPU. The last launch signals completion and makes its results visible to the CPU.
+fn a5Kick to void
+n = get a5N 0
+if eq n 0
+ret
+end
+l = mul sub n 1 64
+a5P4 l 0x00021302
+a5P8 add l 56 mapaddr get a5Q 2
+r = mapset get a5Q 2 8 8 1
+first = ulong 0x00020d02
+if gt n 1
+a5P4 0 first
+else
+a5P4 0 0x00021502
+end
+a5Part get a5Q 3 false 0 n
+a5Part get a5Q 0 true 0 n
+cpufence
+sent = add get a5Sent 0 n
+r = mapset get a5Q 1 56 8 sent
+cpufence
+r = mapset get a5Bell 0 get a5BellOff 0 8 sub sent 1
+put a5Sent 0 sent
+put a5N 0 0
+end
+
+fn a5Wait to void
+t0 = monons
+while ne mapget get a5Q 2 8 8 0 bound 10000000000
+cpurelax
+if gt sub monons t0 30000000000
+k = write 2 a5TWait 0 len a5TWait
+exit 1
+end
+end
+cpufence
+end
+
+fn a5Close to void
+r = fclose get a5Fd 1
+r = fclose get a5Fd 0
+end

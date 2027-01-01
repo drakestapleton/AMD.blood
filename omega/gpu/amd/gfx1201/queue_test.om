@@ -1,0 +1,122 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note Exercise the real AQL writer on anonymous Linux mappings, with no KFD or GPU.
+text qt_ok "OMEGA gfx1201 queue_cpu=PASS packets=129 slots=64 hardware=NOT_RUN\n"
+
+fn qt_init to void
+  elf_set_expected_mach 0x4e
+  table = checked mapnew -1 0 4096 3 34
+  put launch 0 ulong table
+  for i ulong 8
+    h = checked mapnew -1 0 4096 3 34
+    r = checked mapset table mul i 24 8 ulong h
+  end
+  put dev 3 128
+  put dev 4 2
+  put dev 11 16
+  put el 6 256
+  put launch 2 1
+  put launch 3 10000000000
+  put launch 4 1028
+  put launch 5 9
+  put launch 6 1
+  put launch 8 ulong checked mapnew -1 0 4096 3 34
+  put launch 9 16
+  put launch 10 64
+  queuehdr
+  r = checked mapset lh 7 0 8 1
+  r = checked mapset lh 7 8 8 1
+end
+
+fn qt_header to bool
+  q = lh 5
+  if or ne mapget q 8 8 mapaddr lh 3 ne mapget q 24 4 64
+    ret false
+  end
+  if or ne mapget q 72 4 63 ne mapget q 76 4 31
+    ret false
+  end
+  if or ne mapget q 136 4 128 ne mapget q 180 4 2
+    ret false
+  end
+  ret eq mapget q 192 8 mapaddr lh 4
+end
+
+fn qt_slot i ulong to bool
+  off = mul rem i 64 64
+  ring = lh 3
+  if or ne mapget ring off 4 0x11502 ne mapget ring add off 4 4 0x10020
+    ret false
+  end
+  if or ne mapget ring add off 8 4 1 ne mapget ring add off 12 4 mul add i 1 32
+    ret false
+  end
+  if or ne mapget ring add off 16 4 1 ne mapget ring add off 20 4 1
+    ret false
+  end
+  if ne mapget ring add off 32 8 add mapaddr lh 0 256
+    ret false
+  end
+  if ne mapget ring add off 40 8 mapaddr lh 1
+    ret false
+  end
+  ret eq mapget ring add off 56 8 mapaddr lh 7
+end
+
+fn main to int
+  if ne argcnt 2
+    ret 64
+  end
+  mode = argnum 1
+  qt_init
+  if not qt_header
+    ret 90
+  end
+  if eq mode 1
+    r = checked mapset lh 4 8 8 17
+    dispatch
+    ret 91
+  end
+  if or eq mode 2 eq mode 4
+    note No consumer. One packet stalls at completion. Packet 65 stalls at the full ring.
+    if eq mode 4
+      put launch 2 65
+      r = checked mapset lh 7 8 8 65
+    end
+    put launch 3 200000000
+    dispatch
+    ret 92
+  end
+  if eq mode 3
+    put launch 6 2
+    packet 0
+    ret 93
+  end
+  if ne mode 0
+    ret 64
+  end
+  for i ulong 129
+    put launch 5 add i 1
+    packet i
+    if or ne mapget lh 5 56 8 add i 1 ne mapget long get launch 8 16 8 i
+      ret 94
+    end
+    if not qt_slot i
+      ret 95
+    end
+    note Stand in for the consumer releasing one slot.
+    r = checked mapset lh 5 128 8 add i 1
+  end
+  for j ulong 64
+    if not qt_slot add j 65
+      ret 96
+    end
+  end
+  r = checked mapdrop long get launch 8
+  for i ulong 8
+    r = checked mapdrop lh i
+  end
+  r = checked mapdrop long get launch 0
+  emit qt_ok
+  ret 0
+end

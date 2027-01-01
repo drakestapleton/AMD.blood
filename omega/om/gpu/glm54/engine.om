@@ -1,0 +1,745 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note Pure Seeded OM-2 GLM-5.4 (glm-loop) MI300X inference engine.
+note Runs all 106 virtual layer visits (26 prelude + 2x28 looped + 24 coda) directly on /dev/kfd.
+note Exact MLA + Loop Transformer gating + DSA Lightning Indexer (pos >= 2048) + 256-expert top-8 MoE.
+
+const ENG_MAX_CTX ulong 8192
+const ENG_SWA_WIN ulong 128
+const ENG_TOPK ulong 2048
+const ENG_DIM ulong 6144
+const ENG_VOCAB ulong 154880
+
+note Activation workspace float offsets (in g4Work, total ~1.1M floats = ~4.4 MiB)
+const W_H ulong 0
+const W_CYC ulong 6144
+const W_XN ulong 12288
+const W_QR ulong 18432
+const W_QRAW ulong 20480
+const W_QABS ulong 36864
+const W_QMLA ulong 69632
+const W_KVA ulong 106496
+const W_KVCMPR ulong 107072
+const W_CTXLAT ulong 107584
+const W_AHEAD ulong 140352
+const W_AOUT ulong 156736
+const W_FNIN ulong 162880
+const W_DG ulong 169024
+const W_DU ulong 181312
+const W_ROUTER ulong 193600
+const W_SELIDS ulong 193856
+const W_SELWTS ulong 193864
+const W_EXPG ulong 193872
+const W_EXPU ulong 210256
+const W_EXPD ulong 226640
+const W_SHG ulong 275792
+const W_SHU ulong 277840
+const W_SHOUT ulong 279888
+const W_IQ ulong 286032
+const W_IK ulong 290128
+const W_IKN ulong 290256
+const W_IW ulong 290384
+const W_DSASC ulong 290416
+const W_LGDOT ulong 298608
+const W_BETA ulong 298612
+const W_CS ulong 298616
+const W_LOGITS ulong 298680
+const W_PVAL ulong 453560
+const W_PIDX ulong 454168
+const W_OUTIDX ulong 454776
+const W_END ulong 454784
+
+global engWork long 1
+global engWorkVa ulong 1
+global engKvMain ulong 78
+global engKvSwa ulong 28
+global engLidK ulong 78
+global engTopK ulong 28
+global engCurTopK ulong 1
+global engHasTopK uchar 1
+global engDsaHost uchar 32768
+global engTopKHost uchar 8192
+global engTopKIdx uint 8192
+global engLogitHost uchar 620000
+global engRng ulong 1
+
+fn engA off ulong to ulong
+ret add get engWorkVa 0 mul off 4
+end
+
+fn engLayVa il ulong sl ulong to ulong
+ret get ggLayVa add mul il GG_SLOTS sl
+end
+
+fn engLayTy il ulong sl ulong to ulong
+ret ulong get ggLayTy add mul il GG_SLOTS sl
+end
+
+fn engAllocCaches to void
+m = a5New mul W_END 4 A5_VRAM
+put engWork 0 m
+put engWorkVa 0 mapaddr m
+note Allocate KV main cache: 78 layers * 8192 * 576 * 4 = 18,874,368 B/layer (~1.37 GiB total)
+for il ulong GG_LAYERS
+put engKvMain il g4Alloc mul ENG_MAX_CTX 2304
+end
+note Allocate Loop Pass-2 SWA KV cache: 28 layers * 128 * 2304 = 294,912 B/layer (8.25 MiB)
+for k ulong 28
+put engKvSwa k g4Alloc mul ENG_SWA_WIN 2304
+put engTopK k g4Alloc mul ENG_TOPK 4
+end
+put engCurTopK 0 g4Alloc mul ENG_TOPK 4
+note Allocate DSA Lightning Indexer K cache: 21 full layers * 8192 * 512 B = 4,194,304 B/layer (88 MiB)
+for il ulong GG_LAYERS
+if ne get ggIdxFull il 0
+put engLidK il g4Alloc mul ENG_MAX_CTX 512
+else
+put engLidK il 0
+end
+end
+put engRng 0 0x9e3779b97f4a7c15
+end
+
+note Host top-2048 selection from DSA scores[0..n_kv-1] (only invoked when pos >= 2048)
+fn engSelectTop2048 n_kv ulong dst_va ulong to void
+g4Run
+r = mapread get engWork 0 mul W_DSASC 4 engDsaHost 0 mul n_kv 4
+if ne r long mul n_kv 4
+g4Stop 85
+end
+note Keep top-2048 via binary min-heap of size 2048 (O(n_kv log 2048) -> ~0.15 ms!)
+for i ulong ENG_TOPK
+put engTopKIdx i uint i
+end
+note Build min-heap on first 2048 elements
+k = ulong 1024
+while gt k 0 bound 1025
+k = sub k 1
+cur = k
+while true bound 16
+l = add mul cur 2 1
+if ge l ENG_TOPK
+break
+end
+sm = l
+r_i = add l 1
+sv = g4GetF32 engDsaHost mul ulong get engTopKIdx sm 4
+if lt r_i ENG_TOPK
+rv = g4GetF32 engDsaHost mul ulong get engTopKIdx r_i 4
+if lt rv sv
+sm = r_i
+sv = rv
+end
+end
+cv = g4GetF32 engDsaHost mul ulong get engTopKIdx cur 4
+if le cv sv
+break
+end
+tmp = get engTopKIdx cur
+put engTopKIdx cur get engTopKIdx sm
+put engTopKIdx sm tmp
+cur = sm
+end
+end
+note Stream remaining elements 2048..n_kv-1
+for i ulong sub n_kv ENG_TOPK bound 16384
+idx = add ENG_TOPK i
+val = g4GetF32 engDsaHost mul idx 4
+rootv = g4GetF32 engDsaHost mul ulong get engTopKIdx 0 4
+if gt val rootv
+put engTopKIdx 0 uint idx
+cur = ulong 0
+while true bound 16
+l = add mul cur 2 1
+if ge l ENG_TOPK
+break
+end
+sm = l
+r_i = add l 1
+sv = g4GetF32 engDsaHost mul ulong get engTopKIdx sm 4
+if lt r_i ENG_TOPK
+rv = g4GetF32 engDsaHost mul ulong get engTopKIdx r_i 4
+if lt rv sv
+sm = r_i
+sv = rv
+end
+end
+cv = g4GetF32 engDsaHost mul ulong get engTopKIdx cur 4
+if le cv sv
+break
+end
+tmp = get engTopKIdx cur
+put engTopKIdx cur get engTopKIdx sm
+put engTopKIdx sm tmp
+cur = sm
+end
+end
+end
+note Pack 2048 u32 indices and upload to dst_va (need direct slab lookup or copy via engWork!)
+note Actually store into engWork staging and K_COPY to dst_va!
+for i ulong ENG_TOPK
+v = get engTopKIdx i
+p = mul i 4
+put engTopKHost p uchar and v 255
+put engTopKHost add p 1 uchar and shr v 8 255
+put engTopKHost add p 2 uchar and shr v 16 255
+put engTopKHost add p 3 uchar shr v 24
+end
+r = mapwrite get engWork 0 mul W_DSASC 4 engTopKHost 0 mul ENG_TOPK 4
+g4P engA W_DSASC
+g4P dst_va
+g4W uint ENG_TOPK
+g4Go K_COPY div ENG_TOPK 256 1
+end
+
+fn engLoopGateStart cycle ulong to void
+note cycle_input = h
+g4P engA W_H
+g4P engA W_CYC
+g4W uint ENG_DIM
+g4Go K_COPY 24 1
+note xn = rms_norm(cycle_input, eps=FLT_EPSILON=1.1920929e-7, unweighted)
+g4P engA W_CYC
+g4P 0
+g4P engA W_XN
+g4W uint ENG_DIM
+g4Fl 1.1920929e-7f32
+g4Go K_RMSNORM 1 1
+note lg_dot = loop_gate[cycle].weight [Q8_0, 1x6144] @ xn
+w_va = get ggTopVa 3
+b_va = get ggTopVa 4
+if eq cycle 1
+w_va = get ggTopVa 5
+b_va = get ggTopVa 6
+end
+g4P w_va
+g4P engA W_XN
+g4P engA W_LGDOT
+g4W uint 192
+g4W uint 1
+g4W uint 0
+g4W uint 0
+g4W uint 0
+g4Go K_GEMV_Q8_0 1 1
+note beta = sigmoid(lg_dot + bias)
+g4P engA W_LGDOT
+g4P b_va
+g4P engA W_BETA
+g4Go K_LOOP_SIGMOID 1 1
+end
+
+fn engLoopGateEnd to void
+note h = cycle_in + beta * (h - cycle_in)
+g4P engA W_CYC
+g4P engA W_H
+g4P engA W_BETA
+g4W uint ENG_DIM
+g4Go K_LOOP_BLEND 24 1
+end
+
+fn engLayerVisit visit ulong il ulong second bool pos ulong to void
+note 1. Attention RMSNorm: xn = rmsnorm(h, attn_norm)
+g4P engA W_H
+g4P engLayVa il S_ATTN_NORM
+g4P engA W_XN
+g4W uint ENG_DIM
+g4Fl 1.0e-5f32
+g4Go K_RMSNORM 1 1
+
+note 2. Q LoRA A + RMSNorm: qr = rmsnorm(wq_a @ xn, q_a_norm)
+g4P engLayVa il S_Q_A
+g4P engA W_XN
+g4P engA W_QR
+g4P get g4LutVa 0
+g4W uint 24
+g4Go K_GEMV_IQ4_XS 2048 1
+
+g4P engA W_QR
+g4P engLayVa il S_Q_A_NORM
+g4P engA W_QR
+g4W uint 2048
+g4Fl 1.0e-5f32
+g4Go K_RMSNORM 1 1
+
+note 3. Lightning Indexer (on full layers during pass 1; always store lid_k so later pos>=2048 works!)
+topk_va = ulong 0
+n_main = add pos 1
+if not second
+if ne get ggIdxFull il 0
+note indexer_k = hadamard128(rope64(layernorm128(idx_k @ xn))) -> lid_k[pos]
+g4P engLayVa il S_IDX_K
+g4P engA W_XN
+g4P engA W_IK
+g4W uint 192
+g4W uint 128
+g4W uint 0
+g4W uint 0
+g4W uint 0
+g4Go K_GEMV_Q8_0 128 1
+
+g4P engA W_IK
+g4P engLayVa il S_IDX_K_NORM_W
+g4P engLayVa il S_IDX_K_NORM_B
+g4P engA W_IKN
+g4Fl 1.0e-5f32
+g4Go K_LAYERNORM128 1 1
+
+g4P engA W_IKN
+g4P engA W_CS
+g4W uint 128
+g4W uint 0
+g4Go K_ROPE64 1 1
+
+g4P engA W_IKN
+g4Go K_HADAMARD128 1 1
+
+g4P engA W_IKN
+g4P add get engLidK il mul pos 512
+g4W uint 128
+g4Go K_COPY 1 1
+
+if ge pos ENG_TOPK
+note Need actual top-2048 selection!
+g4P engLayVa il S_IDX_Q_B
+g4P engA W_QR
+g4P engA W_IQ
+g4P get g4LutVa 0
+g4W uint 8
+g4Go K_GEMV_IQ4_XS 4096 1
+
+g4P engA W_IQ
+g4P engA W_CS
+g4W uint 128
+g4W uint 0
+g4Go K_ROPE64 32 1
+
+g4P engA W_IQ
+g4Go K_HADAMARD128 32 1
+
+g4P engLayVa il S_IDX_PROJ
+g4P engA W_XN
+g4P engA W_IW
+g4W uint ENG_DIM
+g4Fl 0.015625f32
+g4Go K_GEMV_F32 32 1
+
+g4P engA W_IQ
+g4P get engLidK il
+g4P engA W_IW
+g4P engA W_DSASC
+g4Go K_DSA_SCORE add pos 1 1
+
+engSelectTop2048 add pos 1 get engCurTopK 0
+put engHasTopK 0 1
+end
+end
+if ne get engHasTopK 0 0
+topk_va = get engCurTopK 0
+n_main = ENG_TOPK
+if and ge visit 26 lt visit 54
+note Save loop pass-1 top_k for pass-2 reuse
+g4P topk_va
+g4P get engTopK sub visit 26
+g4W uint ENG_TOPK
+g4Go K_COPY div ENG_TOPK 256 1
+end
+end
+else
+if ge pos ENG_TOPK
+topk_va = get engTopK sub il 26
+n_main = ENG_TOPK
+end
+end
+
+note 4. Q LoRA B (16384 = 64*256) and KV_A (576 = 512+64)
+g4P engLayVa il S_Q_B
+g4P engA W_QR
+g4P engA W_QRAW
+g4P get g4LutVa 0
+g4W uint 8
+g4Go K_GEMV_IQ4_XS 16384 1
+
+g4P engLayVa il S_KV_A
+g4P engA W_XN
+g4P engA W_KVA
+g4W uint 192
+g4W uint 576
+g4W uint 0
+g4W uint 0
+g4W uint 0
+g4Go K_GEMV_Q8_0 576 1
+
+note 5. RoPE on q_pe (64 heads, stride 256, off 192) and k_pe (1 head, stride 576, off 512)
+g4P engA W_QRAW
+g4P engA W_CS
+g4W uint 256
+g4W uint 192
+g4Go K_ROPE64 64 1
+
+g4P engA W_KVA
+g4P engA W_CS
+g4W uint 576
+g4W uint 512
+g4Go K_ROPE64 1 1
+
+note 6. RMSNorm on kv_cmpr (512)
+g4P engA W_KVA
+g4P engLayVa il S_KV_A_NORM
+g4P engA W_KVCMPR
+g4W uint 512
+g4Fl 1.0e-5f32
+g4Go K_RMSNORM 1 1
+
+note 7. Absorbed Q: q_abs[64, 512] = wk_b[64, 512, 192] @ q_nope[64, 192]
+g4P engLayVa il S_K_B
+g4P engA W_QRAW
+g4P engA W_QABS
+g4W uint 6
+g4W uint 512
+g4W uint 256
+g4W uint 512
+g4W uint 0
+g4Go K_GEMV_Q8_0 512 64
+
+note Pack Q_mla[64, 576] = [q_abs(512), q_pe(64)]
+g4P engA W_QABS
+g4P engA W_QRAW
+g4P engA W_QMLA
+g4Go K_PACK_Q_MLA 64 1
+
+note 8. Store K=[kv_cmpr(512), k_pe(64)] into KV cache (main for pass 1, SWA ring for pass 2)
+swa_va = ulong 0
+n_swa = ulong 0
+if not second
+g4P engA W_KVCMPR
+g4P engA add W_KVA 512
+g4P get engKvMain il
+g4W uint pos
+g4Go K_KV_STORE 1 1
+else
+swa_va = get engKvSwa sub il 26
+slot_swa = rem pos ENG_SWA_WIN
+g4P engA W_KVCMPR
+g4P engA add W_KVA 512
+g4P swa_va
+g4W uint slot_swa
+g4Go K_KV_STORE 1 1
+n_swa = add pos 1
+if gt n_swa ENG_SWA_WIN
+n_swa = ENG_SWA_WIN
+end
+end
+
+note 9. MLA Attention (64 heads -> ctx_lat[64, 512])
+g4P engA W_QMLA
+g4P get engKvMain il
+g4P swa_va
+g4P topk_va
+g4P engA W_CTXLAT
+g4W uint n_main
+g4W uint n_swa
+g4Fl 0.0625f32
+g4Go K_MLA_ATTN 64 1
+
+note 10. Uncompress V: attn_head[64, 256] = wv_b[64, 256, 512] @ ctx_lat[64, 512]
+g4P engLayVa il S_V_B
+g4P engA W_CTXLAT
+g4P engA W_AHEAD
+g4W uint 16
+g4W uint 256
+g4W uint 512
+g4W uint 256
+g4W uint 0
+g4Go K_GEMV_Q8_0 256 64
+
+note 11. Output projection wo [Q6_K, 6144x16384] + residual add
+g4P engLayVa il S_ATTN_O
+g4P engA W_AHEAD
+g4P engA W_AOUT
+g4W uint 64
+g4Go K_GEMV_Q6_K ENG_DIM 1
+
+g4P engA W_H
+g4P engA W_AOUT
+g4P engA W_H
+g4W uint ENG_DIM
+g4Go K_ADD 24 1
+
+note 12. FFN RMSNorm
+g4P engA W_H
+g4P engLayVa il S_FFN_NORM
+g4P engA W_FNIN
+g4W uint ENG_DIM
+g4Fl 1.0e-5f32
+g4Go K_RMSNORM 1 1
+
+note 13. Dense FFN (il < 3) vs 256-expert top-8 MoE + shared expert (il >= 3)
+if lt il 3
+g4P engLayVa il S_FFN_GATE
+g4P engA W_FNIN
+g4P engA W_DG
+g4W uint 24
+g4Go K_GEMV_Q5_K 12288 1
+
+g4P engLayVa il S_FFN_UP
+g4P engA W_FNIN
+g4P engA W_DU
+g4W uint 24
+g4Go K_GEMV_Q5_K 12288 1
+
+g4P engA W_DG
+g4P engA W_DU
+g4P engA W_DG
+g4W uint 12288
+g4Go K_SILU_MUL 48 1
+
+g4P engLayVa il S_FFN_DOWN
+g4P engA W_DG
+g4P engA W_AOUT
+g4W uint 48
+g4Go K_GEMV_Q5_K ENG_DIM 1
+
+g4P engA W_H
+g4P engA W_AOUT
+g4P engA W_H
+g4W uint ENG_DIM
+g4Go K_ADD 24 1
+else
+note MoE router [F32, 256x6144] -> top-8 sigmoid + bias + norm * 2.5
+g4P engLayVa il S_EXP_GATE_INP
+g4P engA W_FNIN
+g4P engA W_ROUTER
+g4W uint ENG_DIM
+g4Fl 1.0f32
+g4Go K_GEMV_F32 256 1
+
+g4P engA W_ROUTER
+g4P engLayVa il S_EXP_BIAS
+g4P engA W_SELIDS
+g4P engA W_SELWTS
+g4Fl 2.5f32
+g4Go K_MOE_ROUTE 1 1
+
+note Routed gate [2048x6144] across 8 selected experts
+kg = ulong K_MOE_IQ1_M
+if eq engLayTy il S_EXP_GATE GT_IQ1_S
+kg = K_MOE_IQ1_S
+end
+g4P engLayVa il S_EXP_GATE
+g4P engA W_FNIN
+g4P engA W_EXPG
+g4P get g4LutVa 0
+g4P engA W_SELIDS
+g4W uint 24
+g4W uint 2048
+g4W uint 0
+g4Go kg 2048 8
+
+note Routed up [2048x6144] across 8 selected experts (IQ1_S or IQ1_M)
+ku = ulong K_MOE_IQ1_M
+if eq engLayTy il S_EXP_UP GT_IQ1_S
+ku = K_MOE_IQ1_S
+end
+g4P engLayVa il S_EXP_UP
+g4P engA W_FNIN
+g4P engA W_EXPU
+g4P get g4LutVa 0
+g4P engA W_SELIDS
+g4W uint 24
+g4W uint 2048
+g4W uint 0
+g4Go ku 2048 8
+
+note SiLU(gate) * up across all 8*2048 = 16384 elements
+g4P engA W_EXPG
+g4P engA W_EXPU
+g4P engA W_EXPG
+g4W uint 16384
+g4Go K_SILU_MUL 64 1
+
+note Routed down [6144x2048] across 8 selected experts (IQ1_M or IQ2_XXS)
+kd = ulong K_MOE_IQ1_M
+if eq engLayTy il S_EXP_DOWN GT_IQ2_XXS
+kd = K_MOE_IQ2_XXS
+end
+g4P engLayVa il S_EXP_DOWN
+g4P engA W_EXPG
+g4P engA W_EXPD
+g4P get g4LutVa 0
+g4P engA W_SELIDS
+g4W uint 8
+g4W uint ENG_DIM
+g4W uint 2048
+g4Go kd ENG_DIM 8
+
+note Shared expert [IQ4_XS, 2048x6144 -> 6144x2048]
+g4P engLayVa il S_SHEXP_GATE
+g4P engA W_FNIN
+g4P engA W_SHG
+g4P get g4LutVa 0
+g4W uint 24
+g4Go K_GEMV_IQ4_XS 2048 1
+
+g4P engLayVa il S_SHEXP_UP
+g4P engA W_FNIN
+g4P engA W_SHU
+g4P get g4LutVa 0
+g4W uint 24
+g4Go K_GEMV_IQ4_XS 2048 1
+
+g4P engA W_SHG
+g4P engA W_SHU
+g4P engA W_SHG
+g4W uint 2048
+g4Go K_SILU_MUL 8 1
+
+g4P engLayVa il S_SHEXP_DOWN
+g4P engA W_SHG
+g4P engA W_SHOUT
+g4P get g4LutVa 0
+g4W uint 8
+g4Go K_GEMV_IQ4_XS ENG_DIM 1
+
+note Weighted MoE reduce + shared expert + residual add into h
+g4P engA W_H
+g4P engA W_SHOUT
+g4P engA W_EXPD
+g4P engA W_SELWTS
+g4W uint ENG_DIM
+g4Go K_MOE_REDUCE 24 1
+end
+end
+
+fn engRandF32 to f32
+s = get engRng 0
+s = xor s shl s 13
+s = xor s shr s 7
+s = xor s shl s 17
+put engRng 0 s
+ret div f32 and s 0xffffff 16777216.0f32
+end
+
+note Run one full GLM-5.4 forward pass for token tok_id at position pos.
+note If need_logits is false (prefill non-final token), skips LM head for speed.
+note Returns next token ID (greedy if temp <= 0, else temperature/top-p sampled).
+fn engStep tok_id ulong pos ulong need_logits bool temp f32 to ulong
+if ge pos ENG_MAX_CTX
+ret TOK_EOS
+end
+note Upload exact f64-computed RoPE cos/sin for this pos
+g4FillRope pos
+r = mapwrite get engWork 0 mul W_CS 4 g4CsBuf 0 256
+if ne r 256
+g4Stop 86
+end
+put engHasTopK 0 0
+note 0. Embed token (Q4_K row lookup, 24 blocks * 144 B = 3456 B/row)
+g4P get ggTopVa 0
+g4P engA W_H
+g4W uint tok_id
+g4W uint 3456
+g4Go K_EMBED_Q4_K 24 1
+
+note 1. Execute all 106 virtual visits:
+note    visit 0..25   -> il 0..25 (prelude)
+note    visit 26..53  -> il 26..53 (loop cycle 0, gated by loop_gate_0)
+note    visit 54..81  -> il 26..53 (loop cycle 1, gated by loop_gate_1, second=true)
+note    visit 82..105 -> il 54..77 (coda)
+for visit ulong 106
+second = and ge visit 54 lt visit 82
+il = visit
+if second
+il = sub visit 28
+else
+if ge visit 82
+il = sub visit 28
+end
+end
+if eq visit 26
+engLoopGateStart 0
+end
+if eq visit 54
+engLoopGateStart 1
+end
+engLayerVisit visit il second pos
+if or eq visit 53 eq visit 81
+engLoopGateEnd
+end
+end
+
+if not need_logits
+g4Run
+ret 0
+end
+
+note 2. Final output_norm + LM head [Q6_K, 154880 x 6144]
+g4P engA W_H
+g4P get ggTopVa 1
+g4P engA W_H
+g4W uint ENG_DIM
+g4Fl 1.0e-5f32
+g4Go K_RMSNORM 1 1
+
+g4P get ggTopVa 2
+g4P engA W_H
+g4P engA W_LOGITS
+g4W uint 24
+g4Go K_GEMV_Q6_K ENG_VOCAB 1
+
+if le temp 0.0f32
+g4P engA W_LOGITS
+g4P engA W_PVAL
+g4P engA W_PIDX
+g4W uint ENG_VOCAB
+g4Go K_ARGMAX_PART 605 1
+
+g4P engA W_PVAL
+g4P engA W_PIDX
+g4P engA W_OUTIDX
+g4W uint 605
+g4Go K_ARGMAX_FINAL 1 1
+g4Run
+
+r = mapread get engWork 0 mul W_OUTIDX 4 engTopKHost 0 4
+b0 = ulong get engTopKHost 0
+b1 = ulong get engTopKHost 1
+b2 = ulong get engTopKHost 2
+b3 = ulong get engTopKHost 3
+ret or or b0 shl b1 8 or shl b2 16 shl b3 24
+end
+
+note Temperature sampling on host (top-64 softmax)
+g4Run
+r = mapread get engWork 0 mul W_LOGITS 4 engLogitHost 0 mul ENG_VOCAB 4
+mx = f32 -1.0e30
+best = ulong 0
+for i ulong ENG_VOCAB bound 160000
+v = g4GetF32 engLogitHost mul i 4
+if gt v mx
+mx = v
+best = i
+end
+end
+inv_t = div 1.0f32 temp
+sum_p = f64 0.0
+for i ulong ENG_VOCAB bound 160000
+v = g4GetF32 engLogitHost mul i 4
+d = mul sub v mx inv_t
+if gt d -16.0f32
+sum_p = add sum_p g4Exp64 f64 d
+end
+end
+u = mul f64 engRandF32 sum_p
+acc = f64 0.0
+for i ulong ENG_VOCAB bound 160000
+v = g4GetF32 engLogitHost mul i 4
+d = mul sub v mx inv_t
+if gt d -16.0f32
+acc = add acc g4Exp64 f64 d
+if ge acc u
+ret i
+end
+end
+end
+ret best
+end

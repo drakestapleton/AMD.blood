@@ -1,0 +1,27 @@
+; SPDX-License-Identifier: MIT
+; Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+; In rb_fit, base is the fixed reservation plus aligned KV storage on one rank.
+; The free device bytes are (base + resident) + room.
+; Adding the offloaded bytes must recover the full shard plus base and room.
+theorem Rdna.rankBalance
+  (forall base Nat (forall resident Nat (forall room Nat (forall host Nat
+    (Eq@1 Nat
+      (Count.plus (Count.plus (Count.plus base resident) room) host)
+      (Count.plus (Count.plus base (Count.plus resident host)) room))))))
+  by intro base intro resident intro room intro host exact
+    (Count.trans
+      (Count.plus (Count.plus (Count.plus base resident) room) host)
+      (Count.plus (Count.plus (Count.plus base resident) host) room)
+      (Count.plus (Count.plus base (Count.plus resident host)) room)
+      (Count.revLast (Count.plus base resident) room host)
+      (Count.liftLeft Count.plus
+        (Count.plus (Count.plus base resident) host)
+        (Count.plus base (Count.plus resident host))
+        room (Count.assoc base resident host)))
+
+; The contiguous Wave32 group after g starts at the preceding start plus 32.
+; vadd.isa shifts a group number left by five. The host test covers the tail.
+theorem Rdna.waveStep
+  (forall g Nat
+    (Eq@1 Nat (Count.times (Nat.succ g) 32) (Count.plus (Count.times g 32) 32)))
+  by intro g exact (Count.succTimes g 32)
