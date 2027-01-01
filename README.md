@@ -1,6 +1,6 @@
-<p align="center">
-  <img src="media/brand/banner.webp" alt="AMD.blood: an electrified blood drop with a blue Omega core. LLMs served on AMD GPUs, compiled by Omega." width="100%">
-</p>
+<p align="center"><picture><source media="(prefers-color-scheme: light)" srcset="media/hub/head-amd-light.webp"><source media="(prefers-color-scheme: dark)" srcset="media/hub/head-amd.webp"><img src="media/hub/head-amd.webp" width="100%" alt="AMD.blood: LLM serving on AMD GPUs, compiled by Omega. Its drop hops on a chip."></picture></p>
+
+<p align="center"><a href="https://github.com/drakestapleton/cuda.blood">CUDA</a> &nbsp;·&nbsp; <b>AMD</b> &nbsp;·&nbsp; <a href="https://github.com/drakestapleton/Intel.blood">Intel</a> &nbsp;·&nbsp; <a href="https://github.com/drakestapleton/Apple.blood">Apple</a> &nbsp;·&nbsp; <a href="https://github.com/drakestapleton/ARM.blood">ARM</a> &nbsp;·&nbsp; <a href="https://github.com/drakestapleton/x86.blood">x86</a> &nbsp;·&nbsp; <a href="https://github.com/drakestapleton/SPIR.blood">SPIR</a> &nbsp;·&nbsp; <a href="https://github.com/drakestapleton/WebGPU.blood">WebGPU</a><br><a href="https://github.com/drakestapleton">All my projects</a></p>
 <p align="center">
   <img src="media/brand/badge-license.png" alt="License: MIT" height="28">
   <a href="https://github.com/drakestapleton/omega-mv"><img src="media/brand/badge-compiler.png" alt="Compiler: Omega 2.1.7" height="28"></a>
@@ -12,7 +12,7 @@
 
 # AMD.blood: LLM serving on AMD GPUs, compiled by Omega
 
-One compiler, `omc`, builds the server from Omega source: the OpenAI-style HTTP endpoint and the code that drives the GPU straight through the Linux `/dev/kfd` interface. The GPU kernels are instruction tables that Omega packs into AMD code objects.
+One compiler, `omc`, builds the server from Omegese source: the OpenAI-style HTTP endpoint and the code that drives the GPU straight through the Linux `/dev/kfd` interface. The GPU kernels are instruction tables that Omega packs into AMD code objects.
 
 <p align="center">
   <img src="media/brand/race.webp" alt="Cold start to first tokens on AMD MI325X: Omega 7.2 seconds, vLLM 240.5 seconds, SGLang 309.7 seconds." width="100%">
@@ -43,7 +43,7 @@ curl http://127.0.0.1:18099/v1/chat/completions -H 'Content-Type: application/js
 
 ### Or build the Qwen 3.8 27B server from this repo
 
-[runtime/](runtime/) holds the whole server as Omega source: chat `messages` in, tokens streamed as they are made, on one MI300X or MI325X with about 30 GB of GPU memory in use.
+[runtime/](runtime/) holds the whole server as Omegese source: chat `messages` in, tokens streamed as they are made, on one MI300X or MI325X with about 30 GB of GPU memory in use.
 
 ```sh
 git clone https://github.com/drakestapleton/AMD.blood && cd AMD.blood
@@ -126,7 +126,7 @@ flowchart LR
 - [omega/](omega/): the full source, copied from omega-mv by [sync.sh](sync.sh) and listed in [SOURCES.sha256](SOURCES.sha256).
 - [om/gpu/glm54](https://github.com/drakestapleton/omega-mv/tree/main/om/gpu/glm54): the GLM 5.4 server.
 - [gpu/amd](https://github.com/drakestapleton/omega-mv/tree/main/gpu/amd): kernels, launcher and the Qwen 3.8 server.
-- [media/brand/](media/brand/): this page's art, drawn in Omega ([build.sh](media/brand/src/build.sh)).
+- [media/brand/](media/brand/): this page's art, drawn in Omegese ([build.sh](media/brand/src/build.sh)).
 
 <img src="media/brand/header-license.png" alt="" width="100%">
 
