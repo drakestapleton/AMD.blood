@@ -1,0 +1,1349 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton
+note amd-blood-serve: OpenAI style chat server for Qwen/Qwen3.8-27B-FP8 on MI300X and MI325X.
+note The parent loads the tokenizer, has emit-plan write the GPU plan, starts one launcher that keeps
+note the weights resident, then accepts connections. Each connection is a forked child. A child
+note holds one of max-slots admission tokens and, while it generates, the single worker token.
+note cf: 0 port, 1 IPv4, 2 context, 3 max slots, 4 shared map, 5 listen fd, 6 worker in, 7 worker out,
+note 8 9 slot pipe, 10 11 worker pipe, 12 worker pid, 13 connection number, 14 model dir length,
+note 15 bin dir length, 16 kernel dir length, 17 node given, 18 node, 19 encode only, 20 own index
+global cf ulong 21
+global mdir uchar 1024
+global bdir uchar 1024
+global kdir uchar 1024
+global wdir uchar 64
+global pk uchar 65536
+note pn: 0 packet length, 1 records, 2 start of the open record, 3 overflow
+global pn ulong 4
+global envp uchar 64
+global wst uchar 4
+global ix uchar 4194304
+global shname uchar 65536
+global shoff ulong 257
+global shcnt ulong 1
+global wq uchar 1048576
+global wqn ulong 1
+global wb uchar 65536
+note wn: 0 cursor, 1 length, 2 line length, 3 parse cursor
+global wn ulong 4
+global wl uchar 256
+const CHILDREN ulong 32
+const MDEAD ulong 100
+
+text kernels "addnorm5120_e3 argmax_final argmax_part attn256_causal_prefill attn256_gate attn256_gate_batch attn256_merge_step attn256_part_step attn256_prep_batch attn256_prep_step bf16gemm_e3 bf16gemv_e3 embed5120_batch embed5120_step fp8gemm_b128f_e3 fp8gemm_mfma64_e3 fp8gemv_b128f_e3 fp8gemv_gate_up_silu gdnconv4_prefill gdnconv4_qknorm_step gdnparams_batch gdnqknorm_batch gdnrmsgate gdnrmsgate_batch gdnstate_prefill gdnstate_step_e3 mlpsilu_batch pos_set rmsnorm5120 step_advance bf16gemv_k5120_e4 fp8gemv_b128f_k17408_e4 fp8gemv_b128f_k5120_e4 fp8gemv_b128f_k6144_e4 fp8gemv_gate_up_silu_k5120_e4 gdnconv4_chunk gdnstate_chunk attn256_prep_chunk attn256_causal_chunk "
+text x1 "--model-dir"
+text x2 "--bin-dir"
+text x3 "--kernel-dir"
+text x4 "--host"
+text x5 "--port"
+text x6 "--node"
+text x7 "--context"
+text x8 "--max-slots"
+text x9 "--tokenizer-sha256"
+text x10 "--encode"
+text slash "/"
+text upkern "/../kernels"
+text sxtok "/tokenizer.json"
+text sxidx "/model.safetensors.index.json"
+text sxplan "/serve.plan"
+text sxemit "/emit-plan-x86"
+text sxlaunch "/launch-x86"
+text sxhs ".hsaco"
+text sxst ".safetensors"
+text mtpst "mtp.safetensors"
+text wmapk "\"weight_map\""
+text tmpd "/tmp/amd-blood-"
+text pmode "omega-e4-res"
+text pone "1"
+text lmode "resident"
+text lwait "120000000000"
+text envk "OMEGA_KFD_NODE="
+text envs "OMEGA_KFD_NODE=scan"
+text wready "OMEGA_WORKER_READY"
+text rgen "\nGEN "
+text rstop " 2 248046 248044"
+text rcan "\nCANCEL\n"
+text u1 "usage: amd-blood-serve --model-dir DIR [--host IPv4] [--port N] [--node N] [--context N] [--max-slots N]\n"
+text u2 "       [--bin-dir DIR] [--kernel-dir DIR] [--tokenizer-sha256 HEX]\n       amd-blood-serve --encode --model-dir DIR < request.json\n"
+text s1 "amd-blood: tokenizer ready\n"
+text s2 "amd-blood: GPU plan ready, loading weights\n"
+text s3 "amd-blood: listening on port "
+text s4 "amd-blood: control tokens differ from the Qwen 3.8 layout\n"
+text s5 "amd-blood: model.safetensors.index.json is missing or lists no shards\n"
+text s6 "amd-blood: paths are too long for one argument packet\n"
+text s7 "amd-blood: emit-plan-x86 failed\n"
+text s8 "amd-blood: the GPU worker stopped before it was ready\n"
+text s9 "amd-blood: cannot listen on that address\n"
+text s10 "amd-blood: the GPU worker exited, stopping\n"
+text s11 "amd-blood: system resources unavailable\n"
+text s12 "amd-blood: cannot create a private directory under /tmp\n"
+text rhealth "/health"
+text rmodels "/v1/models"
+text rchat "/v1/chat/completions"
+text mget "GET"
+text mpost "POST"
+text jctype "application/json"
+text hretry "Retry-After"
+text hone "1"
+text mroute "Routes: GET /health, GET /v1/models, POST /v1/chat/completions."
+text mverb "Use GET for /health and /v1/models, POST for /v1/chat/completions."
+text mbusy "All request slots are taken. Try again shortly."
+text mfail "The GPU worker could not finish this request."
+text mbig "The request body is larger than 983040 bytes."
+
+fn die why view uchar * code int to void
+r = write 2 why 0 len why
+exit code
+end
+
+note ======== shared state: two cells per child (pid, tokens held) and the worker-gone flag
+fn shget i ulong to ulong
+ret mapget long get cf 4 mul i 8 8
+end
+fn shset i ulong v ulong to void
+r = mapset long get cf 4 mul i 8 8 v
+end
+
+fn pipe2 slot ulong flags int to void
+p = new uchar 8 0
+if ne pipefds p 0 8 flags 0
+die s11 74
+end
+for k ulong 2
+v = ulong 0
+for j ulong 4
+v = or v shl ulong get p add mul k 4 j mul j 8
+end
+put cf add slot k v
+end
+end
+
+fn tokenwrite slot ulong n ulong to void
+b = new uchar 1 84
+for i ulong n bound 64
+r = write int get cf slot b 0 1
+end
+end
+
+fn tokentake slot ulong to bool
+b = new uchar 1 0
+ret eq read int get cf slot b 0 1 1
+end
+
+fn holdflag to ulong
+ret add mul get cf 20 2 1
+end
+
+fn slotrelease to void
+c = holdflag
+shset c and shget c 2
+tokenwrite 9 1
+end
+
+fn workrelease to void
+c = holdflag
+shset c and shget c 1
+tokenwrite 11 1
+end
+
+note ======== argument packets
+fn pkreset to void
+put pn 0 2
+put pn 1 0
+put pn 3 0
+end
+fn pkopen to void
+put pn 2 get pn 0
+put pn 0 add get pn 0 2
+put pn 1 add get pn 1 1
+end
+fn pkput s view uchar * to void
+for i ulong len s bound 4096
+p = get pn 0
+if ge p len pk
+put pn 3 1
+ret
+end
+put pk p get s i
+put pn 0 add p 1
+end
+end
+fn pkclose to void
+if gt get pn 0 len pk
+put pn 3 1
+end
+if ne get pn 3 0
+die s6 64
+end
+o = get pn 2
+n = sub sub get pn 0 o 2
+put pk o uchar and n 255
+put pk add o 1 uchar shr n 8
+put pk 0 uchar and get pn 1 255
+put pk 1 uchar shr get pn 1 8
+end
+fn pkadd s view uchar * to void
+pkopen
+pkput s
+pkclose
+end
+note which: 0 model dir, 1 bin dir, 2 kernel dir, 3 work dir
+fn pkdir which ulong to void
+n = get cf 14
+if eq which 1
+n = get cf 15
+end
+if eq which 2
+n = get cf 16
+end
+if eq which 3
+n = ulong get wdir 63
+end
+b = new uchar 1024 0
+for i ulong n bound 1024
+if eq which 0
+put b i get mdir i
+end
+if eq which 1
+put b i get bdir i
+end
+if eq which 2
+put b i get kdir i
+end
+if eq which 3
+put b i get wdir i
+end
+end
+pkput part b 0 n
+end
+fn pknum v ulong to void
+b = new uchar 20 0
+p = ulong 20
+while ge v 10 bound 20
+p = sub p 1
+put b p uchar add rem v 10 48
+v = div v 10
+end
+p = sub p 1
+put b p uchar add v 48
+pkadd part b p sub 20 p
+end
+note Write dir + suffix into out; returns its length.
+fn pathto out1 edit uchar * which ulong sfx view uchar * to ulong
+pkreset
+pkopen
+pkdir which
+pkput sfx
+pkclose
+n = sub get pn 0 4
+if gt n len out1
+die s6 64
+end
+for i ulong n bound 4096
+put out1 i get pk add 4 i
+end
+ret n
+end
+
+note ======== shard list from the index, in the planner's order
+fn shsame a ulong s view uchar * to bool
+o = get shoff a
+if ne sub get shoff add a 1 o len s
+ret false
+end
+for i ulong len s bound 256
+if ne get shname add o i get s i
+ret false
+end
+end
+ret true
+end
+
+fn endswith s view uchar * t view uchar * to bool
+if lt len s len t
+ret false
+end
+b = sub len s len t
+for i ulong len t bound 64
+if ne get s add b i get t i
+ret false
+end
+end
+ret true
+end
+
+fn equals s view uchar * t view uchar * to bool
+ret and eq len s len t endswith s t
+end
+
+fn shadd s view uchar * to void
+c = get shcnt 0
+if or not endswith s sxst equals s mtpst
+ret
+end
+for i ulong c bound 256
+if shsame i s
+ret
+end
+end
+o = get shoff c
+if or ge c 256 gt add o len s len shname
+die s5 65
+end
+for i ulong len s bound 256
+put shname add o i get s i
+end
+put shoff add c 1 add o len s
+put shcnt 0 add c 1
+end
+
+note Byte order of two names, a shorter prefix first.
+fn shless a ulong b ulong to bool
+oa = get shoff a
+gb1 = get shoff b
+la = sub get shoff add a 1 oa
+lb = sub get shoff add b 1 gb1
+for i ulong la bound 256
+if ge i lb
+ret false
+end
+x = get shname add oa i
+y = get shname add gb1 i
+if ne x y
+ret lt x y
+end
+end
+ret lt la lb
+end
+
+fn shards to void
+p = new uchar 1200 0
+n = pathto edit p 0 sxidx
+fd = fopen p 0 n 0 0
+if lt fd 0
+die s5 65
+end
+tot = ulong 0
+while lt tot len ix bound 4194304
+r = read int fd ix tot sub len ix tot
+if le r 0
+break
+end
+tot = add tot ulong r
+end
+z = fclose int fd
+name = new uchar 256 0
+at1 = ulong 0
+seen = false
+while lt at1 tot bound 4194305
+if ne get ix at1 34
+at1 = add at1 1
+continue
+end
+at1 = add at1 1
+k = ulong 0
+while lt at1 tot bound 4194305
+c = get ix at1
+at1 = add at1 1
+if eq c 34
+break
+end
+if lt k 256
+put name k c
+end
+k = add k 1
+end
+if and seen le k 250
+shadd view part name 0 k
+end
+if eq k 10
+if eq get name 0 119
+seen = true
+end
+end
+end
+if eq get shcnt 0 0
+die s5 65
+end
+end
+
+fn pkshards to void
+c = get shcnt 0
+used = new uchar 256 0
+name = new uchar 256 0
+for r ulong c bound 256
+best = ulong 999
+for i ulong c bound 256
+if eq get used i 0
+if eq best 999
+best = i
+else
+if shless i best
+best = i
+end
+end
+end
+end
+put used best 1
+o = get shoff best
+n = sub get shoff add best 1 o
+for i ulong n bound 256
+put name i get shname add o i
+end
+pkopen
+pkdir 0
+pkput slash
+pkput view part name 0 n
+pkclose
+end
+end
+
+note ======== child programs
+fn buildenv to ulong
+b = new uchar 20 0
+put envp 0 1
+n = len envs
+if eq get cf 17 0
+for i ulong n bound 64
+put envp add 4 i get envs i
+end
+else
+n = len envk
+for i ulong n bound 64
+put envp add 4 i get envk i
+end
+p = ulong 20
+v = get cf 18
+while ge v 10 bound 20
+p = sub p 1
+put b p uchar add rem v 10 48
+v = div v 10
+end
+p = sub p 1
+put b p uchar add v 48
+while lt p 20 bound 20
+put envp add 4 n get b p
+n = add n 1
+p = add p 1
+end
+end
+put envp 2 uchar n
+ret add n 4
+end
+
+fn plan to void
+pkreset
+pkopen
+pkdir 1
+pkput sxemit
+pkclose
+pkopen
+pkdir 0
+pkclose
+pkopen
+pkdir 3
+pkput sxplan
+pkclose
+pknum get cf 2
+pknum sub get cf 2 1
+pkadd pmode
+pkadd pone
+pid = fork
+if lt pid 0
+die s11 74
+end
+if eq pid 0
+r = dupfd 2 1 0
+r = execprog pk 0 get pn 0
+exit 127
+end
+w = waitpid int pid wst 0 4 0
+if or ne w pid or ne get wst 0 0 ne get wst 1 0
+cleanwork
+die s7 70
+end
+end
+
+fn mkwork to void
+b = new uchar 20 0
+p = ulong 20
+v = ulong getpid
+while ge v 10 bound 20
+p = sub p 1
+put b p uchar add rem v 10 48
+v = div v 10
+end
+p = sub p 1
+put b p uchar add v 48
+n = len tmpd
+for i ulong n bound 32
+put wdir i get tmpd i
+end
+while lt p 20 bound 20
+put wdir n get b p
+n = add n 1
+p = add p 1
+end
+put wdir 63 uchar n
+if ne makedir wdir 0 n 448 0
+die s12 73
+end
+end
+
+fn cleanwork to void
+p = new uchar 128 0
+n = pathto edit p 3 sxplan
+r = unlink p 0 n
+r = rmdir wdir 0 ulong get wdir 63
+end
+
+fn worker to void
+pkreset
+pkopen
+pkdir 1
+pkput sxlaunch
+pkclose
+pkadd lmode
+pkopen
+pkdir 3
+pkput sxplan
+pkclose
+a = ulong 0
+for i ulong len kernels bound 4096
+if eq get kernels i 32
+pkopen
+pkdir 2
+pkput slash
+pkput part kernels a sub i a
+pkput sxhs
+pkclose
+a = add i 1
+end
+end
+pkshards
+pkadd lwait
+e = buildenv
+note pipes: cells 6 7 end as the server's ends, the child's ends close after the fork
+pipe2 6 524288
+cin = get cf 6
+sin = get cf 7
+pipe2 6 524288
+sout = get cf 6
+cout = get cf 7
+pid = fork
+if lt pid 0
+die s11 74
+end
+if eq pid 0
+r = dupfd int cin 0 0
+r = dupfd int cout 1 0
+r = execenv pk 0 get pn 0 envp 0 e
+exit 127
+end
+z = fclose int cin
+z = fclose int cout
+put cf 6 sin
+put cf 7 sout
+put cf 12 ulong pid
+end
+
+note ======== worker lines
+fn wlnum to ulong
+p = get wn 3
+n = get wn 2
+while lt p n bound 257
+if ne get wl p 32
+break
+end
+p = add p 1
+end
+v = ulong 0
+while lt p n bound 257
+c = get wl p
+if or lt c 48 gt c 57
+break
+end
+v = add mul v 10 ulong sub c 48
+p = add p 1
+end
+put wn 3 p
+ret v
+end
+
+fn clientgone cs edit ulong * to bool
+if ne get gn 7 0
+ret true
+end
+if gt waitio int get cs HFD 8192 0 0
+put gn 7 1
+ret true
+end
+ret false
+end
+
+fn cancel to void
+if eq get gn 8 0
+put gn 8 1
+r = write int get cf 6 rcan 0 len rcan
+end
+end
+
+note Next whole worker line into wl; false when the worker is gone.
+fn workline cs edit ulong * to bool
+put wn 2 0
+while true bound 9223372036854775807
+if lt get wn 0 get wn 1
+c = get wb get wn 0
+put wn 0 add get wn 0 1
+if eq c 10
+ret true
+end
+n = get wn 2
+if lt n len wl
+put wl n c
+put wn 2 add n 1
+end
+continue
+end
+w = waitio int get cf 7 1 200000000
+if eq w 0
+if ne shget MDEAD 0
+ret false
+end
+if clientgone cs
+cancel
+end
+continue
+end
+r = read int get cf 7 wb 0 len wb
+if le r 0
+ret false
+end
+put wn 0 0
+put wn 1 ulong r
+end
+ret false
+end
+
+fn wqstr s view uchar * to void
+for i ulong len s bound 64
+put wq get wqn 0 get s i
+put wqn 0 add get wqn 0 1
+end
+end
+fn wqnum v ulong to void
+b = new uchar 20 0
+p = ulong 20
+while ge v 10 bound 20
+p = sub p 1
+put b p uchar add rem v 10 48
+v = div v 10
+end
+p = sub p 1
+put b p uchar add v 48
+wqstr part b p sub 20 p
+end
+
+fn submit to bool
+put wqn 0 0
+wqstr rgen
+wqnum get gn 5
+put wq get wqn 0 32
+put wqn 0 add get wqn 0 1
+wqnum get rq 1
+put wq get wqn 0 32
+put wqn 0 add get wqn 0 1
+wqnum get rq 0
+wqstr rstop
+for i ulong get rq 0 bound 131072
+put wq get wqn 0 32
+put wqn 0 add get wqn 0 1
+wqnum ulong get ids i
+end
+put wq get wqn 0 10
+n = add get wqn 0 1
+p = ulong 0
+while lt p n bound 1048577
+r = write int get cf 6 wq p sub n p
+if le r 0
+ret false
+end
+p = add p ulong r
+end
+ret true
+end
+
+note ======== answers
+fn sendobuf cs edit ulong * io edit uchar * to long
+for i ulong get gob 0 bound 8388609
+r = hputb cs io get obuf i
+if lt r 0
+ret r
+end
+end
+ret 0
+end
+
+fn sendjson cs edit ulong * io edit uchar * code ulong to void
+put cs HKEEP 0
+hsetdl cs 60000000000
+r = hrspst cs io code
+r = hfe r hhname cs io hoctype
+r = hfe r hhval cs io jctype
+if eq code 503
+r = hfe r hhname cs io hretry
+r = hfe r hhval cs io hone
+end
+r = hfe r hhend cs io 0 get gob 0
+r = hfe r sendobuf cs io
+r = hfe r hwfin cs io
+end
+
+fn senderror cs edit ulong * io edit uchar * to void
+put gob 0 0
+for i ulong get elen 0 bound 2048
+obyte get ebuf i
+end
+sendjson cs io get rq 2
+end
+
+fn fail cs edit ulong * io edit uchar * status ulong msg view uchar * to void
+put rq 2 0
+if eq status 404
+refuse status msg pempty croute
+end
+if eq status 503
+refuse status msg pempty cbusy
+end
+if eq status 500
+refuse status msg pempty cfail
+end
+refuse status msg pempty cbad
+senderror cs io
+end
+
+note One server-sent event holding obuf. A failed write marks the client as gone.
+fn event cs edit ulong * io edit uchar * to void
+r = hput cs io hsdata
+r = hfe r sendobuf cs io
+r = hfe r hputb cs io 10
+r = hfe r hsseend cs io
+if lt r 0
+put gn 7 1
+end
+put gob 0 0
+end
+
+fn streamstart cs edit ulong * io edit uchar * to void
+put cs HKEEP 0
+hsetdl cs 0
+if lt hrspsse cs io 0
+put gn 7 1
+end
+put gn 6 1
+put gob 0 0
+ohead true
+ostr odel
+ostr orole
+ostr onofin
+event cs io
+end
+
+fn streamtext cs edit ulong * io edit uchar * id ulong last bool to void
+put gob 0 0
+ohead true
+ostr odel
+ostr ocont
+n = get gob 0
+if last
+otextend
+else
+otoken id
+end
+if eq get gob 0 n
+ret
+end
+obyte 34
+ostr onofin
+event cs io
+end
+
+fn streamend cs edit ulong * io edit uchar * to void
+streamtext cs io 0 true
+put gob 0 0
+ohead true
+ostr odel
+ostr oendch
+ofinish
+ostr oclose
+event cs io
+if eq get rq 4 1
+ohead true
+ostr oempty
+ousage
+ostr oclose2
+event cs io
+end
+ostr odone
+event cs io
+r = hwfin cs io
+end
+
+fn ontoken cs edit ulong * io edit uchar * id ulong to void
+n = get gn 0
+put genids n uint id
+put gn 0 add n 1
+if eq get rq 3 1
+if eq get gn 6 0
+streamstart cs io
+end
+if eq get gn 7 0
+streamtext cs io id false
+end
+end
+if clientgone cs
+cancel
+end
+end
+
+note Run the request on the worker this child holds: 0 done, 1 failed.
+fn generate cs edit ulong * io edit uchar * to ulong
+if not submit
+ret 1
+end
+while workline cs bound 9223372036854775807
+k = get wl 0
+put wn 3 0
+while and lt get wn 3 get wn 2 ne get wl get wn 3 32 bound 256
+put wn 3 add get wn 3 1
+end
+if and and ne k 84 ne k 68 ne k 69
+continue
+end
+if ne wlnum get gn 5
+continue
+end
+if eq k 69
+ret 1
+end
+if eq k 84
+if ge get gn 0 get rq 1
+ret 1
+end
+ontoken cs io wlnum
+continue
+end
+put gn 1 wlnum
+n = wlnum
+put gn 2 wlnum
+put gn 3 wlnum
+if ne n get gn 0
+ret 1
+end
+ret 0
+end
+ret 1
+end
+
+fn worktake cs edit ulong * to bool
+while true bound 9223372036854775807
+if ne shget MDEAD 0
+ret false
+end
+if tokentake 10
+c = holdflag
+shset c or shget c 2
+ret true
+end
+w = waitio int get cf 10 1 200000000
+if clientgone cs
+ret false
+end
+end
+ret false
+end
+
+fn chat cs edit ulong * io edit uchar * to void
+data = new uchar 983040 0
+put cs HBCAP 983040
+n = hbodyall cs io data
+if eq n HEBIG
+fail cs io 413 mbig
+ret
+end
+if lt n 0
+r = hreject cs io n
+ret
+end
+parsechat part data 0 ulong n ulong n
+if ne get rq 2 0
+senderror cs io
+ret
+end
+if not tokentake 8
+fail cs io 503 mbusy
+ret
+end
+c = holdflag
+shset c or shget c 1
+put gn 4 div ulong realns 1000000000
+bad = ulong 1
+if worktake cs
+bad = generate cs io
+workrelease
+end
+slotrelease
+if ne get gn 7 0
+ret
+end
+if ne bad 0
+if eq get gn 6 0
+fail cs io 500 mfail
+else
+put rq 2 0
+refuse 500 mfail pempty cfail
+put gob 0 0
+for i ulong sub get elen 0 1 bound 2048
+obyte get ebuf i
+end
+event cs io
+r = hwfin cs io
+end
+ret
+end
+if eq get rq 3 1
+streamend cs io
+ret
+end
+put gob 0 0
+owhole
+if ne get gob 1 0
+fail cs io 500 mfail
+ret
+end
+sendjson cs io 200
+end
+
+fn health to void
+busy = ulong 0
+for i ulong CHILDREN
+busy = add busy and shget add mul i 2 1 1
+end
+ostr ohl1
+onum get cf 2
+ostr ohl2
+onum busy
+ostr ohl3
+onum get cf 3
+ostr ohl4
+end
+
+fn route cs edit ulong * io edit uchar * to void
+h = hispath cs io rhealth
+m = hispath cs io rmodels
+c = hispath cs io rchat
+if not or h or m c
+fail cs io 404 mroute
+ret
+end
+if c
+if not hismeth cs io mpost
+fail cs io 405 mverb
+ret
+end
+chat cs io
+ret
+end
+if not hismeth cs io mget
+fail cs io 405 mverb
+ret
+end
+put gob 0 0
+if h
+health
+else
+ostr omodels
+end
+sendjson cs io 200
+end
+
+fn connection fd int to void
+cs = new ulong HCSLEN 0
+io = new uchar 131072 0
+if lt hinit cs io fd 1 0
+ret
+end
+put cs HMAXMSG 1
+hsettmo cs 30000000000 10000000000
+r = hreqrd cs io
+if gt r 0
+route cs io
+else
+if lt r 0
+r = hreject cs io r
+end
+end
+r = hclose cs
+end
+
+note ======== parent
+note A child that died with tokens in hand gets them returned here; its request is cancelled first.
+fn reap to void
+for i ulong CHILDREN
+pid = shget mul i 2
+if eq pid 0
+continue
+end
+w = waitpid int pid wst 0 4 1
+if eq w 0
+continue
+end
+held = shget add mul i 2 1
+shset add mul i 2 1 0
+if ne and held 2 0
+r = write int get cf 6 rcan 0 len rcan
+tokenwrite 11 1
+end
+if ne and held 1 0
+tokenwrite 9 1
+end
+shset mul i 2 0
+end
+end
+
+fn freeindex to ulong
+for i ulong CHILDREN
+if eq shget mul i 2 0
+ret i
+end
+end
+ret CHILDREN
+end
+
+fn mainloop to void
+while true bound 9223372036854775807
+reap
+if ne waitpid int get cf 12 wst 0 4 1 0
+shset MDEAD 1
+r = sleepns 1000000000
+die s10 1
+end
+i = freeindex
+if eq i CHILDREN
+r = sleepns 5000000
+continue
+end
+c = haccept int get cf 5 50000000
+if lt c 0
+continue
+end
+put cf 13 add get cf 13 1
+put cf 20 i
+pid = fork
+if eq pid 0
+z = fclose int get cf 5
+note Block SIGPIPE: a write to a worker that is gone returns an error.
+z = sigfd 4096 524288
+put gn 5 get cf 13
+put rq 8 get cf 2
+connection int c
+exit 0
+end
+if gt pid 0
+shset mul i 2 ulong pid
+end
+z = fclose int c
+end
+end
+
+fn encodemode to int
+put rq 8 get cf 2
+data = new uchar 983041 0
+n = ulong 0
+while lt n len data bound 983042
+r = read 0 data n sub len data n
+if le r 0
+break
+end
+n = add n ulong r
+end
+if gt n 983040
+ret 65
+end
+parsechat part data 0 n n
+if ne get rq 2 0
+for i ulong get elen 0 bound 2048
+tkpc ulong get ebuf i
+end
+tkpfl
+ret 65
+end
+for i ulong get rq 0 bound 131072
+tcpu ulong get ids i
+tkpc 10
+end
+tkpfl
+ret 0
+end
+
+fn number s view uchar * max1 ulong to ulong
+if or eq len s 0 gt len s 9
+usage
+end
+v = ulong 0
+for i ulong len s bound 9
+c = get s i
+if or lt c 48 gt c 57
+usage
+end
+v = add mul v 10 ulong sub c 48
+end
+if gt v max1
+usage
+end
+ret v
+end
+
+fn usage to void
+r = write 2 u1 0 len u1
+r = write 2 u2 0 len u2
+exit 64
+end
+
+fn ipv4 s view uchar * to ulong
+v = ulong 0
+p = ulong 0
+for k ulong 4
+if gt k 0
+if ge p len s
+usage
+end
+if ne get s p 46
+usage
+end
+p = add p 1
+end
+a = p
+while lt p len s bound 32
+if or lt get s p 48 gt get s p 57
+break
+end
+p = add p 1
+end
+if or eq a p gt sub p a 3
+usage
+end
+v = add mul v 256 number part s a sub p a 255
+end
+if ne p len s
+usage
+end
+ret v
+end
+
+fn defaults to void
+a = new uchar 900 0
+n = argread 0 a 0 len a
+if le n 0
+usage
+end
+k = ulong n
+while gt k 0 bound 901
+if eq get a sub k 1 47
+break
+end
+k = sub k 1
+end
+if eq k 0
+put bdir 0 46
+put kdir 0 46
+k = ulong 1
+else
+k = sub k 1
+if eq k 0
+usage
+end
+for i ulong k bound 900
+put bdir i get a i
+put kdir i get a i
+end
+end
+put cf 15 k
+for i ulong len upkern
+put kdir add k i get upkern i
+end
+put cf 16 add k len upkern
+put cf 0 18099
+put cf 1 2130706433
+put cf 2 4096
+put cf 3 4
+end
+
+fn setopt key view uchar * v view uchar * to void
+n = len v
+if eq n 0
+usage
+end
+if equals key x1
+for i ulong n bound 1024
+put mdir i get v i
+end
+put cf 14 n
+ret
+end
+if equals key x2
+for i ulong n bound 1024
+put bdir i get v i
+end
+put cf 15 n
+ret
+end
+if equals key x3
+for i ulong n bound 1024
+put kdir i get v i
+end
+put cf 16 n
+ret
+end
+if equals key x4
+put cf 1 ipv4 v
+ret
+end
+if equals key x5
+put cf 0 number v 65535
+ret
+end
+if equals key x6
+put cf 18 number v 999999
+put cf 17 1
+ret
+end
+if equals key x7
+put cf 2 number v 131072
+if lt get cf 2 64
+usage
+end
+ret
+end
+if equals key x8
+put cf 3 number v 16
+if eq get cf 3 0
+usage
+end
+ret
+end
+if equals key x9
+if ne n 64
+usage
+end
+for i ulong 64
+put qtpin i get v i
+end
+put qtpinned 0 1
+ret
+end
+usage
+end
+
+fn cli to void
+defaults
+k = new uchar 1000 0
+v = new uchar 1000 0
+n = ulong argcnt
+i = ulong 1
+while lt i n bound 64
+a = argread i k 0 len k
+if lt a 0
+usage
+end
+i = add i 1
+if equals view part k 0 ulong a x10
+put cf 19 1
+continue
+end
+if ge i n
+usage
+end
+b = argread i v 0 len v
+if lt b 0
+usage
+end
+i = add i 1
+setopt view part k 0 ulong a view part v 0 ulong b
+end
+if eq get cf 14 0
+usage
+end
+end
+
+fn awaitready to bool
+n = ulong 0
+cs = new ulong HCSLEN 0
+while workline cs bound 1000000
+if eq get wn 2 len wready
+same = true
+for i ulong len wready
+if ne get wl i get wready i
+same = false
+end
+end
+if same
+ret true
+end
+end
+put wl get wn 2 10
+r = write 2 wl 0 add get wn 2 1
+end
+ret false
+end
+
+fn say s view uchar * to void
+r = write 2 s 0 len s
+end
+
+fn main to int
+cli
+p = new uchar 1200 0
+qtLoadFile p pathto edit p 0 sxtok
+if not chatinit
+die s4 65
+end
+if eq get cf 19 1
+ret encodemode
+end
+say s1
+shards
+m = mapnew -1 0 4096 3 33
+if lt m 0
+die s11 74
+end
+put cf 4 ulong m
+addr = new uchar 16 0
+r = haddr4 addr uint get cf 1 get cf 0
+lf = hlisten addr 64
+if lt lf 0
+die s9 69
+end
+put cf 5 ulong lf
+mkwork
+plan
+say s2
+pipe2 8 526336
+pipe2 10 526336
+tokenwrite 9 get cf 3
+tokenwrite 11 1
+worker
+ok = awaitready
+cleanwork
+if not ok
+die s8 70
+end
+say s3
+put gob 0 0
+onum hport addr
+obyte 10
+r = write 2 obuf 0 get gob 0
+put gob 0 0
+mainloop
+ret 0
+end

@@ -1,0 +1,193 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton
+note reply.om: token ids back to text and the JSON of every answer.
+note A character whose UTF-8 bytes span tokens is held until it is whole. Bytes that never form
+note a character become U+FFFD, once per broken sequence, as a UTF-8 decoder would print them.
+global obuf uchar 8388608
+note gob: 0 length, 1 overflow, 2 UTF-8 state, 3 bytes held
+global gob ulong 4
+global oheld uchar 4
+global genids uint 131072
+note gn: 0 tokens made, 1 finish reason, 2 prefill us, 3 decode us, 4 created, 5 request number,
+note 6 response head sent, 7 client gone, 8 cancel sent
+global gn ulong 9
+text ohex "0123456789abcdef"
+text oesc "\\u00"
+text obadu "\\ufffd"
+text oid "{\"id\":\"chatcmpl-"
+text oobj "\",\"object\":\"chat.completion\",\"created\":"
+text oobjc "\",\"object\":\"chat.completion.chunk\",\"created\":"
+text omod ",\"model\":\"Qwen/Qwen3.8-27B-FP8\",\"choices\":["
+text omsg "{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+text ofin "\"},\"finish_reason\":"
+text odel "{\"index\":0,\"delta\":{"
+text orole "\"role\":\"assistant\",\"content\":\"\""
+text ocont "\"content\":\""
+text oquote "\""
+text onofin "},\"finish_reason\":null}]}"
+text oendch "},\"finish_reason\":"
+text oclose "}]}"
+text ostop "\"stop\""
+text olength "\"length\""
+text ouse1 "\"usage\":{\"prompt_tokens\":"
+text ouse2 ",\"completion_tokens\":"
+text ouse3 ",\"total_tokens\":"
+text oext "},\"amd_blood\":{\"prefill_us\":"
+text oext2 ",\"decode_us\":"
+text oext3 ",\"token_ids\":["
+text oext4 "]}}\n"
+text otail "}],"
+text oempty "],"
+text oclose2 "}}"
+text odone "[DONE]"
+text ohl1 "{\"status\":\"ok\",\"model\":\"Qwen/Qwen3.8-27B-FP8\",\"context\":"
+text ohl2 ",\"requests_active\":"
+text ohl3 ",\"requests_max\":"
+text ohl4 "}\n"
+text omodels "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen/Qwen3.8-27B-FP8\",\"object\":\"model\",\"created\":0,\"owned_by\":\"Qwen\"}]}\n"
+
+fn obyte b uchar to void
+n = get gob 0
+if ge n len obuf
+put gob 1 1
+ret
+end
+put obuf n b
+put gob 0 add n 1
+end
+
+fn ostr s view uchar * to void
+for i ulong len s bound 4096
+obyte get s i
+end
+end
+
+fn onum v ulong to void
+b = new uchar 20 0
+p = ulong 20
+while ge v 10 bound 20
+p = sub p 1
+put b p uchar add rem v 10 48
+v = div v 10
+end
+p = sub p 1
+put b p uchar add v 48
+ostr part b p sub 20 p
+end
+
+fn oflushheld to void
+n = get gob 3
+put gob 3 0
+for i ulong n bound 4
+b = get oheld i
+if lt b 32
+ostr oesc
+obyte get ohex shr b 4
+obyte get ohex and b 15
+else
+if or eq b 34 eq b 92
+obyte 92
+end
+obyte b
+end
+end
+end
+
+fn otextbyte b uchar to void
+ns = js_u8st get gob 2 b
+if and eq ns 9 ne get gob 3 0
+ostr obadu
+put gob 3 0
+ns = js_u8st 0 b
+end
+if eq ns 9
+ostr obadu
+put gob 2 0
+ret
+end
+n = get gob 3
+put oheld n b
+put gob 3 add n 1
+put gob 2 ns
+if eq ns 0
+oflushheld
+end
+end
+
+note Control tokens 248044 to 248057 carry no text. The later added tokens (tool_call, think) do.
+fn otoken id ulong to void
+if and ge id 248044 lt id 248058
+ret
+end
+if ge id get meta 1
+ret
+end
+o = get starts id
+for i ulong ulong get sizes id bound 1024
+otextbyte get spelling add o i
+end
+end
+
+fn otextend to void
+if ne get gob 3 0
+ostr obadu
+end
+put gob 3 0
+put gob 2 0
+end
+
+fn ohead chunk bool to void
+ostr oid
+onum get gn 4
+obyte 45
+onum get gn 5
+if chunk
+ostr oobjc
+else
+ostr oobj
+end
+onum get gn 4
+ostr omod
+end
+
+fn ofinish to void
+if eq get gn 1 0
+ostr ostop
+else
+ostr olength
+end
+end
+
+fn ousage to void
+ostr ouse1
+onum get rq 0
+ostr ouse2
+onum get gn 0
+ostr ouse3
+onum add get rq 0 get gn 0
+end
+
+fn owhole to void
+ohead false
+ostr omsg
+for i ulong get gn 0 bound 131072
+otoken ulong get genids i
+end
+otextend
+ostr ofin
+ofinish
+ostr otail
+ousage
+ostr oext
+onum get gn 2
+ostr oext2
+onum get gn 3
+ostr oext3
+for i ulong get gn 0 bound 131072
+if gt i 0
+obyte 44
+end
+onum ulong get genids i
+end
+ostr oext4
+end

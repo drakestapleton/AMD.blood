@@ -1,0 +1,264 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton
+note worker.om: the line protocol between amd-blood-serve and the process that owns the GPU.
+note One request per line on standard input, decimal fields separated by one space:
+note   GEN seq max_tokens prompt_len stop_len stop_ids... prompt_ids...
+note Answers on standard output, one write per line:
+note   TOK seq id                                as soon as each token is known
+note   DONE seq reason tokens prefill_us decode_us   reason 0 stop id, 1 max_tokens, 2 cancelled
+note   ERR seq                                   the request line was refused
+note Any further input line cancels the running request at the next token boundary. A GEN line
+note that arrived that way runs next, so a caller that died mid-request leaves the worker usable.
+note The composing unit supplies four hooks: wkfirst id, wkforce id pos, wknext pos, wktoken.
+const WKCTX ulong 131072
+const WKVOC ulong 248320
+global wk_in uchar 65536
+global wk_line uchar 1048576
+global wk_ids uint 131072
+global wk_stop uint 8
+global wk_out uchar 256
+note wk: 0 input cursor, 1 input length, 2 end of input, 3 line length, 4 line overflow,
+note 5 parse cursor, 6 parse error, 7 seq, 8 max tokens, 9 prompt length, 10 stop count, 11 out length
+global wk ulong 12
+text wkready "OMEGA_WORKER_READY\n"
+text wkgen "GEN "
+text wktok "TOK "
+text wkdone "DONE "
+text wkerr "ERR "
+
+fn wkfill to bool
+if ne get wk 2 0
+ret false
+end
+r = read 0 wk_in 0 len wk_in
+if le r 0
+put wk 2 1
+ret false
+end
+put wk 0 0
+put wk 1 ulong r
+ret true
+end
+
+fn wkread to bool
+put wk 3 0
+put wk 4 0
+while true bound 9223372036854775807
+if ge get wk 0 get wk 1
+if not wkfill
+ret false
+end
+end
+c = get wk_in get wk 0
+put wk 0 add get wk 0 1
+if eq c 10
+ret true
+end
+n = get wk 3
+if lt n len wk_line
+put wk_line n c
+put wk 3 add n 1
+else
+put wk 4 1
+end
+end
+ret false
+end
+
+note True when the caller sent another line or closed its end: stop at this token boundary.
+fn wkhup to bool
+if or lt get wk 0 get wk 1 ne get wk 2 0
+ret true
+end
+ret ne waitio 0 1 0 0
+end
+
+fn wknum to ulong
+p = get wk 5
+n = get wk 3
+while lt p n bound 1048577
+if ne get wk_line p 32
+break
+end
+p = add p 1
+end
+a = p
+v = ulong 0
+while lt p n bound 1048577
+c = get wk_line p
+if or lt c 48 gt c 57
+break
+end
+if gt v 999999999999
+put wk 6 1
+ret 0
+end
+v = add mul v 10 ulong sub c 48
+p = add p 1
+end
+if eq a p
+put wk 6 1
+end
+put wk 5 p
+ret v
+end
+
+fn wkput s view uchar * to void
+for i ulong len s bound 64
+n = get wk 11
+put wk_out n get s i
+put wk 11 add n 1
+end
+end
+
+fn wkputn v ulong sep uchar to void
+b = new uchar 20 0
+p = ulong 20
+while ge v 10 bound 20
+p = sub p 1
+put b p uchar add rem v 10 48
+v = div v 10
+end
+p = sub p 1
+put b p uchar add v 48
+wkput part b p sub 20 p
+n = get wk 11
+put wk_out n sep
+put wk 11 add n 1
+end
+
+fn wksend to void
+n = get wk 11
+put wk 11 0
+p = ulong 0
+while lt p n bound 257
+r = write 1 wk_out p sub n p
+if le r 0
+exit 70
+end
+p = add p ulong r
+end
+end
+
+fn wkparse to bool
+put wk 5 len wkgen
+put wk 6 0
+put wk 7 wknum
+if ne get wk 6 0
+put wk 7 0
+ret false
+end
+put wk 8 wknum
+put wk 9 wknum
+put wk 10 wknum
+if or ne get wk 4 0 ne get wk 6 0
+ret false
+end
+if or gt get wk 10 8 or eq get wk 8 0 eq get wk 9 0
+ret false
+end
+if or gt get wk 8 WKCTX or gt get wk 9 WKCTX gt add get wk 8 get wk 9 WKCTX
+ret false
+end
+for i ulong get wk 10 bound 8
+v = wknum
+if ge v WKVOC
+ret false
+end
+put wk_stop i uint v
+end
+for i ulong get wk 9 bound 131072
+v = wknum
+if ge v WKVOC
+ret false
+end
+put wk_ids i uint v
+end
+ret and eq get wk 6 0 eq get wk 5 get wk 3
+end
+
+fn wkisstop id ulong to bool
+for i ulong get wk 10 bound 8
+if eq id ulong get wk_stop i
+ret true
+end
+end
+ret false
+end
+
+fn wkfinish reason ulong n ulong t0 long t1 long to void
+t2 = monons
+if eq t1 0
+t1 = t2
+end
+wkput wkdone
+wkputn get wk 7 32
+wkputn reason 32
+wkputn n 32
+wkputn div ulong sub t1 t0 1000 32
+wkputn div ulong sub t2 t1 1000 10
+wksend
+end
+
+fn wkrun to void
+np = get wk 9
+t0 = monons
+wkfirst ulong get wk_ids 0
+for t ulong sub np 1 bound 131072
+if wkhup
+wkfinish 2 0 t0 0
+ret
+end
+i = add t 1
+wkforce ulong get wk_ids i i
+end
+t1 = monons
+for g ulong get wk 8 bound 131072
+id = wktoken
+wkput wktok
+wkputn get wk 7 32
+wkputn id 10
+wksend
+if wkisstop id
+wkfinish 0 add g 1 t0 t1
+ret
+end
+if eq add g 1 get wk 8
+wkfinish 1 add g 1 t0 t1
+ret
+end
+if wkhup
+wkfinish 2 add g 1 t0 t1
+ret
+end
+wknext add np g
+end
+end
+
+fn wkisgen to bool
+if lt get wk 3 len wkgen
+ret false
+end
+for i ulong len wkgen
+if ne get wk_line i get wkgen i
+ret false
+end
+end
+ret true
+end
+
+fn wkloop to void
+wkput wkready
+wksend
+while wkread bound 9223372036854775807
+if wkisgen
+if wkparse
+wkrun
+else
+wkput wkerr
+wkputn get wk 7 10
+wksend
+end
+end
+end
+end

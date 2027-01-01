@@ -34,6 +34,10 @@ for op in vadd_f32 matmul_f32 wmma_bf16 wmma_fp8 gemv_i4; do
   "$T/rdna" replay "$op" "$T/$op.hsaco" > "$T/o" 2>&1 || no "R9700 replay of $op: $(tail -2 "$T/o")"
 done
 ok "Radeon AI PRO R9700 self-test and 5 kernels replayed"
+if [ "$H" = x86linux ]; then
+  sh runtime/build.sh "$T/chat" > "$T/log" 2>&1 || no "chat server: $(tail -3 "$T/log")"
+  ok "Qwen 3.8 chat server and its 39 kernels build and match their digests"
+fi
 # Controls: each planted fault must be refused.
 f=$T/b/kernels/base/vadd.hsaco; cp "$f" "$T/bad"; printf '\377' | dd of="$T/bad" bs=1 conv=notrunc 2>/dev/null
 "$T/b/targets" load AMDGPU_HSACO "$T/bad" gfx942 >/dev/null 2>&1 && no "a damaged kernel file was accepted"

@@ -41,6 +41,19 @@ curl http://127.0.0.1:18099/v1/chat/completions -H 'Content-Type: application/js
 > [!CAUTION]
 > Run it on a trusted network: anyone who can reach port 18099 can use it.
 
+### Or build the Qwen 3.8 27B server from this repo
+
+[runtime/](runtime/) holds the whole server as Omega source: chat `messages` in, tokens streamed as they are made, on one MI300X or MI325X with about 30 GB of GPU memory in use.
+
+```sh
+git clone https://github.com/drakestapleton/AMD.blood && cd AMD.blood
+runtime/build.sh
+runtime/get-model.sh ~/qwen3.8-27b-fp8      # about 30 GB, checked by SHA-256
+runtime/out/bin/amd-blood-serve --model-dir ~/qwen3.8-27b-fp8
+```
+
+It builds on x86-64 Linux. The kernels, planner and dispatch code are the ones in the receipts below; this newer server is waiting for its first GPU run, and `runtime/check-gpu.sh` compares it with those receipts. [Details](runtime/README.md)
+
 <img src="media/brand/header-scoreboard.png" alt="" width="100%">
 
 ## The scoreboard
@@ -87,7 +100,7 @@ Measured 2026-12-13. [Receipt](https://github.com/drakestapleton/omega-mv/blob/m
 | Qwen 3.8 27B FP8 | MI325X | `omega-serve-amd` | [104.4 tok/s, server checked live](https://github.com/drakestapleton/omega-mv/blob/main/evidence/amd-session-e-mi325x-20261212/README.md), 2026-12-12 |
 | Qwen 3.8 27B FP8 | MI300X | `omega-serve-amd` | [87.5 tok/s, server checked live](https://github.com/drakestapleton/omega-mv/blob/main/evidence/amd-session-e-mi300x-20261212/README.md), 2026-12-12 |
 
-`sh build.sh` makes both servers, the launcher and 66 GPU kernels from the source in this repo. Checked 2026-12-31 with Omega 2.1.7 on a machine with no AMD GPU: `check.sh` passes 9 of 9. Both servers pass their self-tests, and 22 kernels match the MI300X hardware receipts byte for byte.
+`sh build.sh` makes both servers, the launcher and 66 GPU kernels from the source in this repo. Checked 2026-12-31 with Omega 2.1.7 on an x86 machine, CPU only: `check.sh` passes 10 of 10. Both servers pass their self-tests, and 22 kernels match the MI300X hardware receipts byte for byte.
 
 <img src="media/brand/header-how.png" alt="" width="100%">
 

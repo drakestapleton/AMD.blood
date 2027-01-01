@@ -1,0 +1,876 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton
+note chat.om: one OpenAI chat completion request in, prompt token ids out, or an error object.
+note The prompt is the Qwen chat template with thinking switched off:
+note   <|im_start|>ROLE\n CONTENT <|im_end|>\n  for each message, CONTENT trimmed, then
+note   <|im_start|>assistant\n<think>\n\n</think>\n\n
+note Every field is either honoured or refused by name. A refused request never reaches the GPU.
+const CVOC ulong 248044
+const CSTART ulong 248045
+const CEND ulong 248046
+const CTHINK ulong 248068
+const CTHEND ulong 248069
+const CCTX ulong 131072
+const CBODY ulong 983040
+note rq: 0 prompt tokens, 1 tokens to generate, 2 error status, 3 stream, 4 usage in stream,
+note 5 a token limit was given, 6 messages token, 7 last role (1 system, 2 user, 3 assistant),
+note 8 context size, 9 fields seen
+global rq ulong 10
+global ids uint 131072
+global ebuf uchar 2048
+global elen ulong 1
+
+text cmodel "Qwen/Qwen3.8-27B-FP8"
+text f1 "model"
+text f2 "messages"
+text f3 "max_tokens"
+text f4 "max_completion_tokens"
+text f5 "temperature"
+text f6 "stream"
+text f7 "stream_options"
+text f8 "top_p"
+text f9 "n"
+text f10 "presence_penalty"
+text f11 "frequency_penalty"
+text f12 "logprobs"
+text f13 "stop"
+text f14 "seed"
+text f15 "user"
+text f16 "tools"
+text f17 "tool_choice"
+text f18 "response_format"
+text f19 "chat_template_kwargs"
+text f20 "logit_bias"
+text f21 "store"
+text crole "role"
+text ccontent "content"
+text ctype "type"
+text ctext "text"
+text cusage "include_usage"
+text cethink "enable_thinking"
+text cnone "none"
+text cauto "auto"
+text rsys "system"
+text rusr "user"
+text rast "assistant"
+text psys "system\n"
+text pusr "user\n"
+text past "assistant\n"
+text pnl "\n"
+text pnl2 "\n\n"
+
+text e1 "{\"error\":{\"message\":\""
+text e2 "\",\"type\":\"invalid_request_error\",\"param\":"
+text e3 ",\"code\":"
+text e4 "}}\n"
+text e5 "\",\"type\":\"server_error\",\"param\":"
+text enull "null"
+text cbad "\"invalid_value\""
+text cunk "\"unsupported_parameter\""
+text cmiss "\"missing_required_parameter\""
+text cnomod "\"model_not_found\""
+text clong "\"context_length_exceeded\""
+text cjson "\"invalid_json\""
+text cbusy "\"server_busy\""
+text cfail "\"inference_failed\""
+text croute "\"not_found\""
+
+text mjson "The request body must be one JSON object in UTF-8."
+text mdup "A request field appears twice."
+text munk "This request field is outside what this server supports. Leave it out."
+text mmodel "This server serves the model Qwen/Qwen3.8-27B-FP8."
+text mmsgs "messages is required: a non-empty array of at most 2048 messages."
+text mmax "The token limit must be a whole number of at least 1, given once as max_tokens or max_completion_tokens."
+text mtemp "This server decodes greedily. Send temperature 0 or leave it out."
+text mstream "stream must be true or false."
+text mopts "stream_options takes include_usage, true or false, on a streamed request."
+text mone "This server decodes greedily and returns one choice. Send 1 or leave this field out."
+text mzero "Penalties are fixed at 0 here. Send 0 or leave this field out."
+text mlogp "This server returns text only. Send false or leave this field out."
+text mstop "Replies end at the model's own end token. Leave this field out."
+text mseed "seed must be a whole number. Replies are greedy, so every seed gives the same reply."
+text muser "user must be a string."
+text mtools "This server answers in plain text. Leave this field out or send an empty array."
+text mchoice "This server answers in plain text. Send none, auto or leave this field out."
+text mform "This server answers in plain text: {type: text}."
+text mkwar "This server runs the model with enable_thinking false."
+text mbias "This server picks the most likely token. Leave this field out or send an empty object."
+text mstore "This server keeps replies in the connection only. Send false or leave this field out."
+text mmsg "Each message takes role and content."
+text mrole "role must be system, user or assistant."
+text morder "A system message may only come first."
+text mlast "The last message must have the role user."
+text mcont "content must be a string or an array of {type: text, text: string} parts."
+text mctl "Message content holds a reserved control token such as <|im_end|>."
+text mctx1 "The request needs "
+text mctx2 " prompt tokens plus "
+text mctx3 " new tokens, and the context holds "
+text mctx4 " tokens."
+
+fn eput s view uchar * to void
+for i ulong len s bound 1024
+n = get elen 0
+if lt n len ebuf
+put ebuf n get s i
+put elen 0 add n 1
+end
+end
+end
+
+fn eputn v ulong to void
+b = new uchar 20 0
+p = ulong 20
+while ge v 10 bound 20
+p = sub p 1
+put b p uchar add rem v 10 48
+v = div v 10
+end
+p = sub p 1
+put b p uchar add v 48
+eput part b p sub 20 p
+end
+
+fn equote s view uchar * to void
+q = new uchar 1 34
+eput q
+eput s
+eput q
+end
+
+note The first refusal wins. Status 500 and above is the server's fault.
+fn refuse status ulong msg view uchar * param view uchar * code view uchar * to void
+if ne get rq 2 0
+ret
+end
+put rq 2 status
+put elen 0 0
+eput e1
+eput msg
+if ge status 500
+eput e5
+else
+eput e2
+end
+if eq len param 0
+eput enull
+else
+equote param
+end
+eput e3
+eput code
+eput e4
+end
+
+text pempty ""
+
+fn refusectx to void
+if ne get rq 2 0
+ret
+end
+put rq 2 400
+put elen 0 0
+eput e1
+eput mctx1
+eputn get rq 0
+eput mctx2
+eputn get rq 1
+eput mctx3
+eputn get rq 8
+eput mctx4
+eput e2
+equote f2
+eput e3
+eput clong
+eput e4
+end
+
+fn pushid id ulong to void
+n = get rq 0
+if lt n CCTX
+put ids n uint id
+end
+put rq 0 add n 1
+end
+
+note tokenizer.om hands every encoded id here. Only the template may place control tokens.
+fn outid id ulong to void
+if ge id CVOC
+refuse 400 mctl f2 cbad
+ret
+end
+pushid id
+end
+
+fn enc s view uchar * to void
+n = len s
+if eq n 0
+ret
+end
+r = enlarge input n
+if lt r 0
+exit 74
+end
+for i ulong n bound 1048576
+put input i get s i
+end
+encodeinput n
+end
+
+note Python str.strip on UTF-8: byte length of the white space character at p, 0 when it is none.
+fn wsat s view uchar * p ulong n ulong to ulong
+c = get s p
+if or eq c 32 or and ge c 9 le c 13 and ge c 28 le c 31
+ret 1
+end
+if gt add p 2 n
+ret 0
+end
+d = get s add p 1
+if eq c 194
+if or eq d 133 eq d 160
+ret 2
+end
+ret 0
+end
+if gt add p 3 n
+ret 0
+end
+e = get s add p 2
+if and eq c 225 and eq d 154 eq e 128
+ret 3
+end
+if and eq c 226 eq d 128
+if or and ge e 128 le e 138 or eq e 168 or eq e 169 eq e 175
+ret 3
+end
+end
+if and eq c 226 and eq d 129 eq e 159
+ret 3
+end
+if and eq c 227 and eq d 128 eq e 128
+ret 3
+end
+ret 0
+end
+
+fn wsend s view uchar * n ulong lo ulong to ulong
+for k ulong 3
+w = add k 1
+if gt add lo w n
+ret 0
+end
+if eq wsat s sub n w n w
+ret w
+end
+end
+ret 0
+end
+
+fn enctrim s view uchar * to void
+n = len s
+p = ulong 0
+while lt p n bound 1048576
+w = wsat s p n
+if eq w 0
+break
+end
+p = add p w
+end
+while gt n p bound 1048576
+w = wsend s n p
+if eq w 0
+break
+end
+n = sub n w
+end
+enc view part s p sub n p
+end
+
+note A number written only with zeros, or a one with an optional all-zero fraction.
+fn neutral src view uchar * tape view uint * t ulong want uchar to bool
+if ne js_type tape t jsnum
+ret false
+end
+o = js_off tape t
+n = js_span tape t
+i = ulong 0
+if eq want 49
+if ne get src o 49
+ret false
+end
+i = ulong 1
+if lt i n
+if ne get src add o 1 46
+ret false
+end
+end
+end
+while lt i n bound 983041
+c = get src add o i
+if or eq c 101 eq c 69
+ret eq want 48
+end
+if and ne c 48 ne c 46
+if or ne c 45 ne i 0
+ret false
+end
+end
+i = add i 1
+end
+ret true
+end
+
+fn fieldid src view uchar * o ulong to ulong
+if js_streq src o f1
+ret 1
+end
+if js_streq src o f2
+ret 2
+end
+if js_streq src o f3
+ret 3
+end
+if js_streq src o f4
+ret 4
+end
+if js_streq src o f5
+ret 5
+end
+if js_streq src o f6
+ret 6
+end
+if js_streq src o f7
+ret 7
+end
+if js_streq src o f8
+ret 8
+end
+if js_streq src o f9
+ret 9
+end
+if js_streq src o f10
+ret 10
+end
+if js_streq src o f11
+ret 11
+end
+if js_streq src o f12
+ret 12
+end
+if js_streq src o f13
+ret 13
+end
+if js_streq src o f14
+ret 14
+end
+if js_streq src o f15
+ret 15
+end
+if js_streq src o f16
+ret 16
+end
+if js_streq src o f17
+ret 17
+end
+if js_streq src o f18
+ret 18
+end
+if js_streq src o f19
+ret 19
+end
+if js_streq src o f20
+ret 20
+end
+if js_streq src o f21
+ret 21
+end
+ret 0
+end
+
+note An object with exactly one member, whose key is name: its value token, or jsnone.
+fn only src view uchar * tape view uint * t ulong name view uchar * to ulong
+if ne js_type tape t jsobj
+ret jsnone
+end
+if ne js_nkids tape t 1
+ret jsnone
+end
+k = js_first tape t
+if not js_streq src js_off tape k name
+ret jsnone
+end
+ret add k 1
+end
+
+fn optmax src view uchar * tape view uint * t ulong name view uchar * to void
+if ne get rq 5 0
+refuse 400 mmax name cbad
+ret
+end
+put rq 5 1
+if ne js_type tape t jsnum
+refuse 400 mmax name cbad
+ret
+end
+o = js_off tape t
+if or not js_isu src o gt js_span tape t 9
+refuse 400 mmax name cbad
+ret
+end
+v = js_tou src o
+if eq v 0
+refuse 400 mmax name cbad
+ret
+end
+put rq 1 v
+end
+
+fn optbool tape view uint * t ulong slot ulong to void
+ty = js_type tape t
+if and ne ty jstrue ne ty jsfalse
+refuse 400 mstream f6 cbad
+ret
+end
+if eq ty jstrue
+put rq slot 1
+end
+end
+
+fn optopts src view uchar * tape view uint * t ulong to void
+if and eq js_type tape t jsobj eq js_nkids tape t 0
+ret
+end
+v = only src tape t cusage
+if eq v jsnone
+refuse 400 mopts f7 cbad
+ret
+end
+ty = js_type tape v
+if and ne ty jstrue ne ty jsfalse
+refuse 400 mopts f7 cbad
+ret
+end
+if eq ty jstrue
+put rq 4 1
+end
+end
+
+note The fields after the first seven only confirm what a greedy text server does anyway.
+fn optrest src view uchar * tape view uint * f ulong t ulong to void
+ty = js_type tape t
+if eq f 8
+if not neutral src tape t 49
+refuse 400 mone f8 cunk
+end
+ret
+end
+if eq f 9
+if not neutral src tape t 49
+refuse 400 mone f9 cunk
+end
+ret
+end
+if eq f 10
+if not neutral src tape t 48
+refuse 400 mzero f10 cunk
+end
+ret
+end
+if eq f 11
+if not neutral src tape t 48
+refuse 400 mzero f11 cunk
+end
+ret
+end
+if eq f 12
+if ne ty jsfalse
+refuse 400 mlogp f12 cunk
+end
+ret
+end
+if eq f 13
+if or ne ty jsarr ne js_nkids tape t 0
+refuse 400 mstop f13 cunk
+end
+ret
+end
+if eq f 14
+if or ne ty jsnum ne js_nflags tape t and js_nflags tape t 1
+refuse 400 mseed f14 cbad
+end
+ret
+end
+if eq f 15
+if ne ty jsstr
+refuse 400 muser f15 cbad
+end
+ret
+end
+optlast src tape f t
+end
+
+fn optlast src view uchar * tape view uint * f ulong t ulong to void
+ty = js_type tape t
+if eq f 16
+if or ne ty jsarr ne js_nkids tape t 0
+refuse 400 mtools f16 cunk
+end
+ret
+end
+if eq f 17
+ok = eq ty jsstr
+if ok
+ok = or js_streq src js_off tape t cnone js_streq src js_off tape t cauto
+end
+if not ok
+refuse 400 mchoice f17 cunk
+end
+ret
+end
+if eq f 18
+v = only src tape t ctype
+ok = ne v jsnone
+if ok
+ok = eq js_type tape v jsstr
+end
+if ok
+ok = js_streq src js_off tape v ctext
+end
+if not ok
+refuse 400 mform f18 cunk
+end
+ret
+end
+if eq f 19
+ok = and eq ty jsobj eq js_nkids tape t 0
+if not ok
+v = only src tape t cethink
+if ne v jsnone
+ok = eq js_type tape v jsfalse
+end
+end
+if not ok
+refuse 400 mkwar f19 cunk
+end
+ret
+end
+if eq f 20
+if or ne ty jsobj ne js_nkids tape t 0
+refuse 400 mbias f20 cunk
+end
+ret
+end
+if ne ty jsfalse
+refuse 400 mstore f21 cunk
+end
+end
+
+fn option src view uchar * tape view uint * f ulong t ulong to void
+ty = js_type tape t
+if eq f 1
+if ne ty jsstr
+refuse 400 mmodel f1 cbad
+ret
+end
+if not js_streq src js_off tape t cmodel
+refuse 404 mmodel f1 cnomod
+end
+ret
+end
+if eq f 2
+n = js_nkids tape t
+if or ne ty jsarr or eq n 0 gt n 2048
+refuse 400 mmsgs f2 cbad
+ret
+end
+put rq 6 t
+ret
+end
+if eq ty jsnull
+ret
+end
+if eq f 3
+optmax src tape t f3
+ret
+end
+if eq f 4
+optmax src tape t f4
+ret
+end
+if eq f 5
+if not neutral src tape t 48
+refuse 400 mtemp f5 cunk
+end
+ret
+end
+if eq f 6
+optbool tape t 3
+ret
+end
+if eq f 7
+optopts src tape t
+ret
+end
+optrest src tape f t
+end
+
+note One text part, appended to txt at w. Returns the new length, or jsnone when it is no text part.
+fn partat src view uchar * tape view uint * t ulong txt edit uchar * w ulong to ulong
+if or ne js_type tape t jsobj ne js_nkids tape t 2
+ret jsnone
+end
+a = js_first tape t
+b = js_mnext tape a
+if js_streq src js_off tape a ctext
+c = a
+a = b
+b = c
+end
+if not and js_streq src js_off tape a ctype js_streq src js_off tape b ctext
+ret jsnone
+end
+a = add a 1
+b = add b 1
+if or ne js_type tape a jsstr ne js_type tape b jsstr
+ret jsnone
+end
+if not js_streq src js_off tape a ctext
+ret jsnone
+end
+if eq w len txt
+ret jsnone
+end
+n = js_sget src js_off tape b part txt w sub len txt w
+if lt n 0
+ret jsnone
+end
+ret add w ulong n
+end
+
+fn content src view uchar * tape view uint * t ulong to void
+txt = new uchar 983041 0
+ty = js_type tape t
+w = ulong 0
+if eq ty jsstr
+n = js_sget src js_off tape t txt
+if lt n 0
+refuse 400 mcont f2 cbad
+ret
+end
+w = ulong n
+else
+if ne ty jsarr
+refuse 400 mcont f2 cbad
+ret
+end
+e = js_first tape t
+while ne e jsnone bound 262144
+w = partat src tape e txt w
+if eq w jsnone
+refuse 400 mcont f2 cbad
+ret
+end
+e = js_enext tape e
+end
+end
+enctrim view part txt 0 w
+end
+
+fn roleof src view uchar * o ulong to ulong
+if js_streq src o rsys
+ret 1
+end
+if js_streq src o rusr
+ret 2
+end
+if js_streq src o rast
+ret 3
+end
+ret 0
+end
+
+fn message src view uchar * tape view uint * t ulong to void
+if ne js_type tape t jsobj
+refuse 400 mmsg f2 cbad
+ret
+end
+role = jsnone
+body = jsnone
+k = js_first tape t
+while ne k jsnone bound 262144
+v = add k 1
+o = js_off tape k
+if js_streq src o crole
+if ne role jsnone
+refuse 400 mdup f2 cbad
+ret
+end
+role = v
+else
+if js_streq src o ccontent
+if ne body jsnone
+refuse 400 mdup f2 cbad
+ret
+end
+body = v
+else
+note Clients echo fields such as refusal or tool_calls as null in assistant turns.
+if ne js_type tape v jsnull
+refuse 400 mmsg f2 cunk
+ret
+end
+end
+end
+k = js_mnext tape k
+end
+if or eq role jsnone eq body jsnone
+refuse 400 mmsg f2 cmiss
+ret
+end
+if ne js_type tape role jsstr
+refuse 400 mrole f2 cbad
+ret
+end
+r = roleof src js_off tape role
+if eq r 0
+refuse 400 mrole f2 cbad
+ret
+end
+if and eq r 1 ne get rq 7 0
+refuse 400 morder f2 cbad
+ret
+end
+put rq 7 r
+pushid CSTART
+if eq r 1
+enc psys
+else
+if eq r 2
+enc pusr
+else
+enc past
+end
+end
+content src tape body
+pushid CEND
+enc pnl
+end
+
+fn limits to void
+n = get rq 0
+c = get rq 8
+if eq get rq 5 0
+put rq 1 1
+if lt n c
+put rq 1 sub c n
+end
+end
+if gt add n get rq 1 c
+refusectx
+end
+end
+
+note On success rq 2 is 0, ids[0 .. rq 0) is the prompt and rq 1 the number of tokens to generate.
+fn parsechat src view uchar * n ulong to void
+tape = new uint 262144 0
+ctx = get rq 8
+for i ulong len rq
+put rq i 0
+end
+put rq 8 ctx
+if or lt js_init tape CBODY 16 0 eq n 0
+refuse 400 mjson pempty cjson
+ret
+end
+if lt js_parse src tape n 1
+refuse 400 mjson pempty cjson
+ret
+end
+if ne js_type tape 0 jsobj
+refuse 400 mjson pempty cjson
+ret
+end
+k = js_first tape 0
+while ne k jsnone bound 262144
+f = fieldid src js_off tape k
+if eq f 0
+refuse 400 munk view part src add js_off tape k 1 namelen src tape k cunk
+ret
+end
+bit = shl ulong 1 f
+if ne and get rq 9 bit 0
+refuse 400 mdup view part src add js_off tape k 1 namelen src tape k cbad
+ret
+end
+put rq 9 or get rq 9 bit
+option src tape f add k 1
+if ne get rq 2 0
+ret
+end
+k = js_mnext tape k
+end
+if eq and get rq 9 4 0
+refuse 400 mmsgs f2 cmiss
+ret
+end
+if and eq get rq 4 1 eq get rq 3 0
+refuse 400 mopts f7 cbad
+ret
+end
+e = js_first tape get rq 6
+while ne e jsnone bound 262144
+message src tape e
+if ne get rq 2 0
+ret
+end
+e = js_enext tape e
+end
+if ne get rq 7 2
+refuse 400 mlast f2 cbad
+ret
+end
+pushid CSTART
+enc past
+pushid CTHINK
+enc pnl2
+pushid CTHEND
+enc pnl2
+limits
+end
+
+note The bytes between a key's quotes are valid JSON string content, so they can be echoed as they are.
+fn namelen src view uchar * tape view uint * k ulong to ulong
+n = js_span tape k
+if lt n 2
+ret 0
+end
+n = sub n 2
+if gt n 64
+ret 0
+end
+ret n
+end
+
+fn spelled id ulong want view uchar * to bool
+if ne ulong get sizes id len want
+ret false
+end
+for i ulong len want bound 64
+if ne get spelling add get starts id i get want i
+ret false
+end
+end
+ret true
+end
+
+text sstart "<|im_start|>"
+text send1 "<|im_end|>"
+text sthink "<think>"
+text sthend "</think>"
+fn chatinit to bool
+unicodeinit
+if or not spelled CSTART sstart not spelled CEND send1
+ret false
+end
+ret and spelled CTHINK sthink spelled CTHEND sthend
+end

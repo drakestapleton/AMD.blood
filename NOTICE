@@ -7,3 +7,11 @@ CUDA.blood by the same author, under the same license.
 
 omega/ is copied from omega-mv by sync.sh, by the same author, under the same
 license. SOURCES.sha256 lists every file.
+
+runtime/vendor/, runtime/src/plan.om and runtime/src/model.om come from
+omega-mv (https://github.com/drakestapleton/omega-mv, commit 46ba4cbbb) by the
+same author, under the same license. Each file keeps its original header.
+
+runtime/vendor/unicode-data.om holds text tables derived from the Unicode
+Character Database, Copyright (c) 1991-2024 Unicode, Inc., under the Unicode
+License v3 (runtime/vendor/UNICODE-LICENSE.txt).
