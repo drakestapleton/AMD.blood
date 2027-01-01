@@ -1,0 +1,270 @@
+note SPDX-License-Identifier: MIT
+note Copyright (c) 2026 Drake Stapleton <drake@aienos.com>
+note Atlas at the direction of Drake Stapleton
+note AMD.blood scoreboard chart. 1200x1080, raw RGB24.
+
+text c_head "MI325X SCOREBOARD"
+text c_sub "Qwen 3.8 27B FP8  ·  one request at a time"
+text c_foot "Same 24 tokens from all three  ·  measured 2026-12-13"
+text c_best "BEST"
+text c_p0 "COLD START  (shorter wins)"
+text c_u0 " s"
+text c_p1 "DECODE, TOKENS A SECOND  (longer wins)"
+text c_u1 " tok/s"
+text c_p2 "24-TOKEN PROMPT TIME  (shorter wins)"
+text c_u2 " ms"
+text c_p3 "256-TOKEN PROMPT TIME  (shorter wins)"
+text c_u3 " ms"
+text c_n0 "Omega"
+text c_n1 "vLLM"
+text c_n2 "SGLang"
+
+note A rounded bar, 40 tall, from x=250.
+fn pill y long w long to void
+  fill_rect 250 y sub w 20 40
+  draw_aa_disc f64 add 230 w f64 add y 20 20.0
+end
+
+fn main to int
+  init_all_fonts
+  reset_clip
+  set_shear 0 0
+  clear_fb BG_R BG_G BG_B
+  set_pen 232 8 28 255
+  add_radial_glow 1040 20 300 40
+  set_pen 46 155 255 255
+  add_radial_glow 120 260 320 22
+  set_pen 232 8 28 255
+  draw_text F_NUM_MD view c_head 44 94 0
+  set_pen 244 248 251 255
+  draw_text F_NUM_MD view c_head 40 90 0
+  set_pen 142 156 170 255
+  draw_text F_MONO_UI view c_sub 42 132 0
+
+  sb_clear
+  sb_str view c_p0
+  set_pen 168 255 0 255
+  draw_sbuf F_MONO_HDR 40 190 0
+
+  sb_clear
+  sb_str view c_n0
+  set_pen 46 155 255 255
+  draw_sbuf F_MONO_HDR 40 240 0
+  set_pen 46 155 255 255
+  pill 208 40
+  set_pen 255 255 255 70
+  fill_rect 256 214 10 5
+  sb_clear
+  sb_u64 7
+  sb_byte uchar 46
+  sb_u64 2
+  sb_str view c_u0
+  set_pen 46 155 255 255
+  draw_sbuf F_MONO_HDR 312 240 0
+  bx = add 336 long measure_sbuf F_MONO_HDR
+  set_pen 168 255 0 255
+  fill_rect bx 211 86 34
+  set_pen 6 8 11 255
+  draw_text F_MONO_TERMB view c_best add bx 43 236 1
+
+  sb_clear
+  sb_str view c_n1
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 40 288 0
+  set_pen 232 8 28 255
+  pill 256 458
+  set_pen 255 255 255 70
+  fill_rect 256 262 428 5
+  sb_clear
+  sb_u64 240
+  sb_byte uchar 46
+  sb_u64 5
+  sb_str view c_u0
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 730 288 0
+
+  sb_clear
+  sb_str view c_n2
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 40 336 0
+  set_pen 255 112 52 255
+  pill 304 590
+  set_pen 255 255 255 70
+  fill_rect 256 310 560 5
+  sb_clear
+  sb_u64 309
+  sb_byte uchar 46
+  sb_u64 7
+  sb_str view c_u0
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 862 336 0
+
+  sb_clear
+  sb_str view c_p1
+  set_pen 168 255 0 255
+  draw_sbuf F_MONO_HDR 40 406 0
+
+  sb_clear
+  sb_str view c_n0
+  set_pen 46 155 255 255
+  draw_sbuf F_MONO_HDR 40 456 0
+  set_pen 46 155 255 255
+  pill 424 590
+  set_pen 255 255 255 70
+  fill_rect 256 430 560 5
+  sb_clear
+  sb_u64 108
+  sb_byte uchar 46
+  sb_u64 4
+  sb_str view c_u1
+  set_pen 46 155 255 255
+  draw_sbuf F_MONO_HDR 862 456 0
+  bx = add 886 long measure_sbuf F_MONO_HDR
+  set_pen 168 255 0 255
+  fill_rect bx 427 86 34
+  set_pen 6 8 11 255
+  draw_text F_MONO_TERMB view c_best add bx 43 452 1
+
+  sb_clear
+  sb_str view c_n1
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 40 504 0
+  set_pen 232 8 28 255
+  pill 472 214
+  set_pen 255 255 255 70
+  fill_rect 256 478 184 5
+  sb_clear
+  sb_u64 39
+  sb_byte uchar 46
+  sb_u64 5
+  sb_str view c_u1
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 486 504 0
+
+  sb_clear
+  sb_str view c_n2
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 40 552 0
+  set_pen 255 112 52 255
+  pill 520 507
+  set_pen 255 255 255 70
+  fill_rect 256 526 477 5
+  sb_clear
+  sb_u64 93
+  sb_byte uchar 46
+  sb_u64 2
+  sb_str view c_u1
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 779 552 0
+
+  sb_clear
+  sb_str view c_p2
+  set_pen 168 255 0 255
+  draw_sbuf F_MONO_HDR 40 622 0
+
+  sb_clear
+  sb_str view c_n0
+  set_pen 46 155 255 255
+  draw_sbuf F_MONO_HDR 40 672 0
+  set_pen 46 155 255 255
+  pill 640 395
+  set_pen 255 255 255 70
+  fill_rect 256 646 365 5
+  sb_clear
+  sb_u64 43
+  sb_byte uchar 46
+  sb_u64 5
+  sb_str view c_u2
+  set_pen 46 155 255 255
+  draw_sbuf F_MONO_HDR 667 672 0
+
+  sb_clear
+  sb_str view c_n1
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 40 720 0
+  set_pen 232 8 28 255
+  pill 688 350
+  set_pen 255 255 255 70
+  fill_rect 256 694 320 5
+  sb_clear
+  sb_u64 38
+  sb_byte uchar 46
+  sb_u64 6
+  sb_str view c_u2
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 622 720 0
+
+  sb_clear
+  sb_str view c_n2
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 40 768 0
+  set_pen 255 112 52 255
+  pill 736 590
+  set_pen 255 255 255 70
+  fill_rect 256 742 560 5
+  sb_clear
+  sb_u64 64
+  sb_byte uchar 46
+  sb_u64 9
+  sb_str view c_u2
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 862 768 0
+
+  sb_clear
+  sb_str view c_p3
+  set_pen 168 255 0 255
+  draw_sbuf F_MONO_HDR 40 838 0
+
+  sb_clear
+  sb_str view c_n0
+  set_pen 46 155 255 255
+  draw_sbuf F_MONO_HDR 40 888 0
+  set_pen 46 155 255 255
+  pill 856 391
+  set_pen 255 255 255 70
+  fill_rect 256 862 361 5
+  sb_clear
+  sb_u64 185
+  sb_byte uchar 46
+  sb_u64 9
+  sb_str view c_u3
+  set_pen 46 155 255 255
+  draw_sbuf F_MONO_HDR 663 888 0
+
+  sb_clear
+  sb_str view c_n1
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 40 936 0
+  set_pen 232 8 28 255
+  pill 904 117
+  set_pen 255 255 255 70
+  fill_rect 256 910 87 5
+  sb_clear
+  sb_u64 55
+  sb_byte uchar 46
+  sb_u64 8
+  sb_str view c_u3
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 389 936 0
+
+  sb_clear
+  sb_str view c_n2
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 40 984 0
+  set_pen 255 112 52 255
+  pill 952 590
+  set_pen 255 255 255 70
+  fill_rect 256 958 560 5
+  sb_clear
+  sb_u64 279
+  sb_byte uchar 46
+  sb_u64 8
+  sb_str view c_u3
+  set_pen 244 248 251 255
+  draw_sbuf F_MONO_HDR 862 984 0
+
+  set_pen 142 156 170 255
+  draw_text F_MONO_UI view c_foot 600 1056 1
+  emit 1200 1080
+  ret 0
+end
